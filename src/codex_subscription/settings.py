@@ -55,13 +55,31 @@ class VerifiedModelStore:
             and efforts and all(isinstance(e, str) and e in REASONING_EFFORTS for e in efforts)
         }
 
-    def record(self, account: str, backend: str, model: str, effort: str) -> None:
-        if not model or effort not in REASONING_EFFORTS:
+    def capabilities(self, account: str, backend: str, model: str) -> tuple[str, ...]:
+        scopes = self._load().get("_capabilities", {})
+        entries = scopes.get(self._scope(account, backend), {}) if isinstance(scopes, dict) else {}
+        values = entries.get(model, []) if isinstance(entries, dict) else []
+        return tuple(value for value in ("image_input", "image_generation")
+                     if isinstance(values, list) and value in values)
+
+    def record(self, account: str, backend: str, model: str, effort: str,
+               capability: str = "text") -> None:
+        if not model or effort not in REASONING_EFFORTS or capability not in {"text", "image_input", "image_generation"}:
             raise ValueError("模型名称或推理档位无效。")
         value = self._load()
         entries = self.models(account, backend)
         entries[model] = list(dict.fromkeys([*entries.get(model, []), effort]))
         value[self._scope(account, backend)] = entries
+        if capability != "text":
+            scopes = value.get("_capabilities", {})
+            if not isinstance(scopes, dict):
+                scopes = {}
+            scoped = scopes.get(self._scope(account, backend), {})
+            if not isinstance(scoped, dict):
+                scoped = {}
+            scoped[model] = list(dict.fromkeys([*self.capabilities(account, backend, model), capability]))
+            scopes[self._scope(account, backend)] = scoped
+            value["_capabilities"] = scopes
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd, name = tempfile.mkstemp(prefix=".verified-models-", dir=self.path.parent)
         temporary = Path(name)

@@ -6,12 +6,15 @@ import base64
 import json
 import mimetypes
 import os
+import secrets
 import ssl
+import struct
+import zlib
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence, TypeVar
 
@@ -77,6 +80,7 @@ class SubscriptionModel:
     default_reasoning_effort: str | None
     supported_reasoning_efforts: tuple[str, ...]
     input_modalities: tuple[str, ...]
+    verified_capabilities: tuple[str, ...] = ()
 
 
 class CodexSubscriptionClient:
@@ -175,9 +179,9 @@ class CodexSubscriptionClient:
 
         return self._run_authenticated(self._send_models)
 
-    def verify_model(self, model: str, effort: str) -> None:
+    def verify_model(self, model: str, effort: str, capability: str = "text") -> None:
         """Probe a requested model once; never substitute another model silently."""
-        if not model or effort not in REASONING_EFFORTS:
+        if not model or effort not in REASONING_EFFORTS or capability not in {"text", "image_input", "image_generation"}:
             raise ValueError("验证模型需要明确指定有效的模型名称和推理档位。")
         account = extract_chatgpt_account_id(self.auth.get_access_token(allow_login=self.allow_login))
         client = CodexSubscriptionClient(
@@ -186,16 +190,44 @@ class CodexSubscriptionClient:
             models_url=self.models_url, client_profile=self.client_profile,
             verified_models=self.verified_models,
         )
-        response = client.create_response(
-            input_items=[{"role": "user", "content": "Reply only OK."}],
-        )
-        response.require_text()
+        if capability == "image_input":
+            # Synthetic pixels only; no user image is sent by this diagnostic.
+            colors = [(255, 0, 0), (0, 0, 255), (0, 180, 0), (255, 255, 0)]
+            secrets.SystemRandom().shuffle(colors)
+            labels = {(255, 0, 0): "red", (0, 0, 255): "blue", (0, 180, 0): "green", (255, 255, 0): "yellow"}
+            def chunk(kind: bytes, data: bytes) -> bytes:
+                return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+            raw = b"".join(b"\0" + b"".join(bytes(colors[x // 40]) for x in range(160)) for _ in range(40))
+            png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 160, 40, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+            response = client.create_response(input_items=[{"role": "user", "content": [
+                {"type": "input_text", "text": "Name the four solid colors from left to right. Return only four lowercase English color names separated by commas."},
+                {"type": "input_image", "image_url": "data:image/png;base64," + base64.b64encode(png).decode()},
+            ]}])
+            if response.require_text().strip().rstrip(".").replace(" ", "").lower() != ",".join(labels[c] for c in colors):
+                raise CodexBackendError("图片理解验证失败：色块顺序识别不正确。")
+        elif capability == "image_generation":
+            response = client.create_response(
+                input_items=[{"role": "user", "content": "Generate one image of a red circle on a white background, no text."}],
+                tools=[{"type": "image_generation", "quality": "low", "size": "1024x1024", "output_format": "png"}],
+                extra_body={"tool_choice": {"type": "image_generation"}},
+            )
+            images = [item.get("result") for item in response.output_items if item.get("type") == "image_generation_call"]
+            try:
+                valid = any(isinstance(image, str) and len(image) < 30_000_000
+                            and base64.b64decode(image, validate=True).startswith(b"\x89PNG\r\n\x1a\n") for image in images)
+            except ValueError:
+                valid = False
+            if not valid:
+                raise CodexBackendError("图片生成验证失败：没有返回 PNG 图像数据。")
+        else:
+            response = client.create_response(input_items=[{"role": "user", "content": "Reply only OK."}])
+            response.require_text()
         if response.model != model:
             raise CodexBackendError(f"模型验证未通过：请求 {model}，实际返回 {response.model!r}。")
         current_account = extract_chatgpt_account_id(self.auth.get_access_token(allow_login=False))
         if current_account != account:
             raise CodexBackendError("验证期间账号发生变化，请重新验证。")
-        self.verified_models.record(account, self.backend_url, model, effort)
+        self.verified_models.record(account, self.backend_url, model, effort, capability)
 
     def _run_authenticated(self, operation: Callable[[str], "T"]) -> "T":
         access_token = self.auth.get_access_token(allow_login=self.allow_login)
@@ -280,11 +312,19 @@ class CodexSubscriptionClient:
                 if slug not in upstream_ids:
                     models.append(SubscriptionModel(
                         slug=slug, display_name=slug,
-                        description="Explicitly verified text inference; absent from upstream catalog. Availability may change.",
+                        description="Explicitly verified inference; absent from upstream catalog. Availability may change.",
                         default_reasoning_effort=efforts[-1],
                         supported_reasoning_efforts=tuple(efforts), input_modalities=("text",),
                     ))
-            return models
+            # Preserve upstream metadata; augment only explicitly tested capabilities.
+            result = []
+            for model in models:
+                capabilities = self.verified_models.capabilities(account_id, self.backend_url, model.slug)
+                modalities = model.input_modalities
+                if "image_input" in capabilities and "image" not in modalities:
+                    modalities = (*modalities, "image")
+                result.append(replace(model, input_modalities=modalities, verified_capabilities=capabilities))
+            return result
         except json.JSONDecodeError as exc:
             raise CodexBackendError("Codex models 接口返回了无效 JSON。") from exc
 

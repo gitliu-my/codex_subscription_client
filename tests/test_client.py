@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import base64
 import tempfile
 import unittest
 import urllib.error
@@ -84,6 +85,53 @@ class ClientTests(unittest.TestCase):
                 with self.assertRaises(CodexBackendError):
                     client.verify_model("gpt-6-luna", "high")
             self.assertFalse(store.path.exists())
+
+    def test_verified_vision_uses_pixels_and_survives_catalog_refresh(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = VerifiedModelStore(Path(directory) / "verified.json")
+            client = CodexSubscriptionClient(auth=FakeAuth(), allow_login=False, verified_models=store)
+            with patch("codex_subscription.client.secrets.SystemRandom.shuffle"), patch.object(
+                CodexSubscriptionClient, "create_response", return_value=CodexResponse(text="red, blue, green, yellow", model="gpt-6-luna")
+            ) as request:
+                client.verify_model("gpt-6-luna", "high", "image_input")
+            content = request.call_args.kwargs["input_items"][0]["content"]
+            self.assertNotIn("red", content[0]["text"])
+            self.assertTrue(base64.b64decode(content[1]["image_url"].split(",", 1)[1]).startswith(b"\x89PNG"))
+            with patch.object(client, "_read_request", return_value=b'{"models": []}'):
+                model = client.list_models()[0]
+            self.assertEqual(model.input_modalities, ("text", "image"))
+            self.assertEqual(model.verified_capabilities, ("image_input",))
+            self.assertEqual(store.capabilities("other", client.backend_url, model.slug), ())
+            self.assertEqual(store.capabilities("account-123", "https://other.example", model.slug), ())
+            # A later text-only probe must not erase already verified vision.
+            store.record("account-123", client.backend_url, model.slug, "medium")
+            self.assertEqual(store.capabilities("account-123", client.backend_url, model.slug), ("image_input",))
+
+    def test_failed_vision_or_text_only_image_generation_never_enables_capability(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = VerifiedModelStore(Path(directory) / "verified.json")
+            client = CodexSubscriptionClient(auth=FakeAuth(), allow_login=False, verified_models=store)
+            for capability in ("image_input", "image_generation"):
+                with patch.object(CodexSubscriptionClient, "create_response", return_value=CodexResponse(text="I can create images", model="gpt-6-luna")):
+                    with self.assertRaises(CodexBackendError):
+                        client.verify_model("gpt-6-luna", "high", capability)
+            self.assertFalse(store.path.exists())
+
+    def test_image_generation_probe_requires_image_result_and_exact_model(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = VerifiedModelStore(Path(directory) / "verified.json")
+            client = CodexSubscriptionClient(auth=FakeAuth(), allow_login=False, verified_models=store)
+            image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jYw8AAAAASUVORK5CYII="
+            response = CodexResponse(text="", model="gpt-6-luna", output_items=[{"type": "image_generation_call", "result": image}])
+            with patch.object(CodexSubscriptionClient, "create_response", return_value=response) as request:
+                client.verify_model("gpt-6-luna", "high", "image_generation")
+            self.assertEqual(request.call_args.kwargs["tools"][0]["type"], "image_generation")
+            self.assertEqual(store.capabilities("account-123", client.backend_url, "gpt-6-luna"), ("image_generation",))
+            response.model = "other-model"
+            with patch.object(CodexSubscriptionClient, "create_response", return_value=response):
+                with self.assertRaises(CodexBackendError):
+                    client.verify_model("gpt-6-sol", "high", "image_generation")
+            self.assertNotIn("gpt-6-sol", store.models("account-123", client.backend_url))
 
     def test_parse_text_response(self) -> None:
         sse = "\n".join(

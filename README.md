@@ -413,3 +413,34 @@ OpenAI 新的 [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sh
 要求应用独立注册和授权，通过 [公共 Responses API](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
 调用；现有凭据不能据此直接视为已满足新流程。迁移需要重新获得用户授权，
 远程托管应用的适用范围应按官方入口确认。本次模型兼容更新没有改变登录方式。
+
+### 单独验证图片能力
+
+模型目录未列出、但已验证文字调用的模型，默认只登记文字输入。
+可在当前订阅账号下分别验证图片理解和绘图，不改变默认模型或应用 API Key 权限：
+
+```sh
+csub models --verify gpt-6-luna --capability image_input --reasoning-effort high --no-login
+csub models --verify gpt-6-luna --capability image_generation --reasoning-effort high --no-login
+```
+
+验证会实际调用模型、消耗订阅额度。看图使用随机排列的合成色块，绘图要求返回 PNG；
+口头声称支持、请求失败、识别错误或实际返回了另一模型，都不会登记成功。
+验证结果仅写本机 `verified_models.json`，按账号和后端隔离，不保存测试图片。
+`/v1/models` 的 `metadata.verified_capabilities` 返回已验证的图片能力；
+看图成功后 `input_modalities` 包含 `image`，不会因重启或刷新模型列表丢失。
+主站同步输入模态后，还需按已验证结果启用其绘图开关；刷新保留管理员的工具开关选择。
+官方模型能力与订阅账号实际可用性不同，验证结果是一次实测记录，未来仍可能变化。
+
+2026-10-02：远端 Mac 的 csub Responses 链路，GPT-6 Luna、Sol、6.1 Sol、Astra
+分别通过色块识别和真实 PNG 生成测试，返回模型名称与请求一致。主站使用同一链路。
+
+#### macOS 源码运行时回退
+
+如果 Xcode 尚未完成许可确认，PyInstaller 的 `lipo` 打包会失败；不自动接受许可。
+可在独立发布目录中用已安装的 Python 3.12 创建 `.venv`，安装项目声明的 `certifi`，
+复制 `src/codex_subscription`，由 `csub` 启动脚本设置本目录 `PYTHONPATH=src` 后
+执行 `.venv/bin/python -m codex_subscription.cli`。这一方式不依赖 Xcode，也不复用
+其他应用的虚拟环境。切换时保留原运行目录，保持 `~/.local/lib/csub/csub` 入口不变；
+测试候选入口后再停止旧 API、替换目录并恢复 API/UI。账号、密钥及验证文件仍留在
+`~/.codex_subscription`，不得放入发布包。回滚只恢复原运行目录和同一服务入口。

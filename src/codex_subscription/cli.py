@@ -65,6 +65,10 @@ def main(argv: list[str] | None = None) -> int:
         "--no-login", action="store_true", help="Fail instead of opening browser."
     )
 
+    models_parser.add_argument("--verify", metavar="MODEL", help="Probe one capability without changing the default model.")
+    models_parser.add_argument("--capability", choices=("text", "image_input", "image_generation"), default="text")
+    models_parser.add_argument("--reasoning-effort", default="high", choices=REASONING_EFFORTS)
+
     config_parser = subparsers.add_parser(
         "config", help="Choose and save the default model and reasoning effort."
     )
@@ -277,13 +281,17 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "models":
-            client = CodexSubscriptionClient(allow_login=not args.no_login, auth=auth)
+            client = CodexSubscriptionClient(allow_login=not args.no_login, auth=auth, timeout_seconds=180)
+            if args.verify:
+                print(f"正在验证 {args.verify} / {args.capability}（消耗订阅额度）...", flush=True)
+                client.verify_model(args.verify, args.reasoning_effort, args.capability)
+                print("验证通过，已记录能力；默认模型未改变。")
             for model in client.list_models():
                 reasoning = ",".join(model.supported_reasoning_efforts) or "-"
                 modalities = ",".join(model.input_modalities) or "text"
                 print(
                     f"{model.slug}\tdefault={model.default_reasoning_effort or '-'}"
-                    f"\treasoning={reasoning}\tinput={modalities}"
+                    f"\treasoning={reasoning}\tinput={modalities}\tverified={','.join(model.verified_capabilities) or '-'}"
                 )
             return 0
 
