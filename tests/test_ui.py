@@ -170,8 +170,8 @@ class DashboardControllerTests(unittest.TestCase):
 
         self.assertEqual(controller.config["host"], "127.0.0.1")
         self.assertEqual(controller.config["port"], 8317)
-        self.assertEqual(controller.config["model"], "gpt-5.6-luna")
-        self.assertEqual(controller.config["reasoning_effort"], "low")
+        self.assertEqual(controller.config["model"], "gpt-6-luna")
+        self.assertEqual(controller.config["reasoning_effort"], "high")
         self.assertEqual(controller.config["max_concurrency"], 10)
         self.assertNotEqual(controller.config["api_key"], "codex-local-translate")
         self.assertGreaterEqual(len(controller.config["api_key"]), 32)
@@ -186,7 +186,7 @@ class DashboardControllerTests(unittest.TestCase):
             self.assertTrue(str(created["secret"]).startswith("csub_live_"))
             self.assertEqual(
                 created["key"]["permissions"],
-                {"gpt-5.6-luna": ["low"]},
+                {"gpt-6-luna": ["high"]},
             )
             self.assertNotIn(
                 str(created["secret"]),

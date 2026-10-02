@@ -129,7 +129,7 @@ csub config
 ```
 
 用 `↑`/`↓` 或 `j`/`k` 移动，回车确认，`q` 或 Esc 取消。模型列表来自当前
-订阅的实时接口，第二步只显示所选模型支持的推理档位。配置保存后，终端
+订阅的实时接口，并补充当前账号在当前后端显式验证过的模型；第二步显示返回或实测过的推理档位。配置保存后，终端
 `ask`、`serve` 和浏览器管理页会共用这套默认值。
 
 脚本环境可以跳过交互菜单：
@@ -139,6 +139,20 @@ csub config \
   --model gpt-5.6-luna \
   --reasoning-effort medium
 ```
+
+新安装默认使用 `gpt-6-luna` / `high`，升级不会覆盖已保存的设置。
+如果上游模型目录尚未列出已开放的新模型，可显式验证并切换：
+
+```bash
+csub config --model gpt-6-luna --reasoning-effort high --verify-model --no-login
+csub restart
+```
+
+`--verify-model` 会消耗一次模型调用，只有完整回复且返回的模型 ID 一致才记录。
+记录按账号和后端隔离，保存到 `~/.codex_subscription/verified_models.json`；
+仅公布实测过的推理档位与文本能力，不是长期可用性或图片能力承诺。
+模型列表读取本身不会触发推理，切换账号也不会沿用另一账号的验证记录。
+调用方显式传入的模型、推理档位仍优先于默认值；应用 Key 的权限不会自动扩大。
 
 发送文本或图片：
 
@@ -338,8 +352,8 @@ for model in client.list_models():
 
 | 变量 | 用途 |
 | --- | --- |
-| `CODEX_SUBSCRIPTION_MODEL` | 默认模型，当前默认 `gpt-5.6-luna`。 |
-| `CODEX_SUBSCRIPTION_REASONING_EFFORT` | 默认推理档，默认 `low`。 |
+| `CODEX_SUBSCRIPTION_MODEL` | 默认模型，新安装默认 `gpt-6-luna`。 |
+| `CODEX_SUBSCRIPTION_REASONING_EFFORT` | 默认推理档，新安装默认 `high`。 |
 | `CODEX_SUBSCRIPTION_TOKEN_FILE` | token 文件，默认 `~/.codex_subscription/auth.json`。 |
 | `CODEX_SUBSCRIPTION_SECRETS_DIR` | Linux 应用 Key 原始值目录，默认 `~/.codex_subscription/secrets`。 |
 | `CODEX_SUBSCRIPTION_TIMEOUT_SECONDS` | 模型请求超时，默认 180 秒。 |
@@ -390,3 +404,12 @@ csub logout
 ## License
 
 [MIT](LICENSE)
+
+### 2026-10-02 接入方式核对
+
+当前实现仍使用旧 Codex OAuth 客户端与 `chatgpt.com/backend-api/codex`。
+已验证的模型调用成功不等于已迁移到新的官方第三方授权方案。
+OpenAI 新的 [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source)
+要求应用独立注册和授权，通过 [公共 Responses API](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
+调用；现有凭据不能据此直接视为已满足新流程。迁移需要重新获得用户授权，
+远程托管应用的适用范围应按官方入口确认。本次模型兼容更新没有改变登录方式。

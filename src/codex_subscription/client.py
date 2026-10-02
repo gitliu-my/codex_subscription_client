@@ -17,6 +17,7 @@ from typing import Any, Callable, Iterator, Sequence, TypeVar
 
 from .auth import CodexOAuth, CodexOAuthError, extract_chatgpt_account_id
 from .responses_compat import apply_backend_options
+from .settings import DEFAULT_MODEL, DEFAULT_REASONING_EFFORT, REASONING_EFFORTS, VerifiedModelStore
 from .transport import urlopen
 
 
@@ -91,10 +92,11 @@ class CodexSubscriptionClient:
         backend_url: str = DEFAULT_BACKEND_URL,
         models_url: str = DEFAULT_MODELS_URL,
         client_profile: CodexClientProfile = DEFAULT_CLIENT_PROFILE,
+        verified_models: VerifiedModelStore | None = None,
     ) -> None:
-        self.model = model or os.getenv("CODEX_SUBSCRIPTION_MODEL", "gpt-5.6-luna")
+        self.model = model or os.getenv("CODEX_SUBSCRIPTION_MODEL", DEFAULT_MODEL)
         self.reasoning_effort = reasoning_effort or os.getenv(
-            "CODEX_SUBSCRIPTION_REASONING_EFFORT", "medium"
+            "CODEX_SUBSCRIPTION_REASONING_EFFORT", DEFAULT_REASONING_EFFORT
         )
         self.timeout_seconds = timeout_seconds or int(
             os.getenv("CODEX_SUBSCRIPTION_TIMEOUT_SECONDS", "180")
@@ -106,6 +108,7 @@ class CodexSubscriptionClient:
         self.backend_url = backend_url
         self.models_url = models_url
         self.client_profile = client_profile
+        self.verified_models = verified_models or VerifiedModelStore()
 
     def generate(
         self,
@@ -168,9 +171,31 @@ class CodexSubscriptionClient:
         yield from self._stream_authenticated(payload)
 
     def list_models(self) -> list[SubscriptionModel]:
-        """Return models currently exposed to this account and client profile."""
+        """Return upstream models plus explicitly probed models for this account."""
 
         return self._run_authenticated(self._send_models)
+
+    def verify_model(self, model: str, effort: str) -> None:
+        """Probe a requested model once; never substitute another model silently."""
+        if not model or effort not in REASONING_EFFORTS:
+            raise ValueError("验证模型需要明确指定有效的模型名称和推理档位。")
+        account = extract_chatgpt_account_id(self.auth.get_access_token(allow_login=self.allow_login))
+        client = CodexSubscriptionClient(
+            model=model, reasoning_effort=effort, timeout_seconds=self.timeout_seconds,
+            allow_login=self.allow_login, auth=self.auth, backend_url=self.backend_url,
+            models_url=self.models_url, client_profile=self.client_profile,
+            verified_models=self.verified_models,
+        )
+        response = client.create_response(
+            input_items=[{"role": "user", "content": "Reply only OK."}],
+        )
+        response.require_text()
+        if response.model != model:
+            raise CodexBackendError(f"模型验证未通过：请求 {model}，实际返回 {response.model!r}。")
+        current_account = extract_chatgpt_account_id(self.auth.get_access_token(allow_login=False))
+        if current_account != account:
+            raise CodexBackendError("验证期间账号发生变化，请重新验证。")
+        self.verified_models.record(account, self.backend_url, model, effort)
 
     def _run_authenticated(self, operation: Callable[[str], "T"]) -> "T":
         access_token = self.auth.get_access_token(allow_login=self.allow_login)
@@ -245,11 +270,21 @@ class CodexSubscriptionClient:
             raw_models = body.get("models", [])
             if not isinstance(raw_models, list):
                 raise CodexBackendError("Codex models 接口缺少 models 数组。")
-            return [
+            models = [
                 _parse_subscription_model(model)
                 for model in raw_models
                 if isinstance(model, dict) and model.get("slug")
             ]
+            upstream_ids = {model.slug for model in models}
+            for slug, efforts in self.verified_models.models(account_id, self.backend_url).items():
+                if slug not in upstream_ids:
+                    models.append(SubscriptionModel(
+                        slug=slug, display_name=slug,
+                        description="Explicitly verified text inference; absent from upstream catalog. Availability may change.",
+                        default_reasoning_effort=efforts[-1],
+                        supported_reasoning_efforts=tuple(efforts), input_modalities=("text",),
+                    ))
+            return models
         except json.JSONDecodeError as exc:
             raise CodexBackendError("Codex models 接口返回了无效 JSON。") from exc
 

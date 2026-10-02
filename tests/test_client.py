@@ -9,10 +9,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 from codex_subscription.client import (
+    CodexBackendError,
+    CodexResponse,
     CodexSubscriptionClient,
     image_to_url,
     parse_response_sse,
 )
+from codex_subscription.settings import VerifiedModelStore
 from codex_subscription.responses_compat import ResponsesCompatibilityError
 
 
@@ -49,6 +52,39 @@ def event(data: dict[str, object]) -> str:
 
 
 class ClientTests(unittest.TestCase):
+    def test_verified_model_is_account_scoped_and_does_not_replace_upstream_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = VerifiedModelStore(Path(directory) / "verified.json")
+            client = CodexSubscriptionClient(auth=FakeAuth(), allow_login=False, verified_models=store)
+            with patch.object(CodexSubscriptionClient, "create_response", return_value=CodexResponse(text="OK", model="gpt-6-luna")) as generate:
+                client.verify_model("gpt-6-luna", "high")
+            generate.assert_called_once()
+            self.assertEqual(store.models("another-account", client.backend_url), {})
+            self.assertEqual(store.models("account-123", "https://another-backend.example"), {})
+            self.assertEqual(store.path.stat().st_mode & 0o777, 0o600)
+            with patch.object(client, "_read_request", return_value=b'{"models": []}'):
+                models = client.list_models()
+            self.assertEqual([(m.slug, m.supported_reasoning_efforts) for m in models], [("gpt-6-luna", ("high",))])
+            body = json.dumps({"models": [{"slug": "gpt-6-luna", "input_modalities": ["text", "image"], "supported_reasoning_levels": [{"effort": "medium"}, {"effort": "high"}]}]}).encode()
+            with patch.object(client, "_read_request", return_value=body):
+                models = client.list_models()
+            self.assertEqual(len(models), 1)
+            self.assertEqual(models[0].supported_reasoning_efforts, ("medium", "high"))
+            self.assertEqual(models[0].input_modalities, ("text", "image"))
+
+    def test_failed_or_substituted_model_is_never_registered(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = VerifiedModelStore(Path(directory) / "verified.json")
+            client = CodexSubscriptionClient(auth=FakeAuth(), allow_login=False, verified_models=store)
+            for result in (CodexResponse(text="OK", model="other-model"), CodexResponse(text="", model="gpt-6-luna")):
+                with patch.object(CodexSubscriptionClient, "create_response", return_value=result):
+                    with self.assertRaises(CodexBackendError):
+                        client.verify_model("gpt-6-luna", "high")
+            with patch.object(CodexSubscriptionClient, "create_response", side_effect=CodexBackendError("failed")):
+                with self.assertRaises(CodexBackendError):
+                    client.verify_model("gpt-6-luna", "high")
+            self.assertFalse(store.path.exists())
+
     def test_parse_text_response(self) -> None:
         sse = "\n".join(
             [

@@ -79,6 +79,10 @@ def main(argv: list[str] | None = None) -> int:
     config_parser.add_argument(
         "--no-login", action="store_true", help="Fail instead of opening browser."
     )
+    config_parser.add_argument(
+        "--verify-model", action="store_true",
+        help="Run one paid/subscription inference probe before saving an explicitly named model and effort.",
+    )
 
     keys_parser = subparsers.add_parser(
         "keys", help="Create and manage application API keys."
@@ -359,6 +363,11 @@ def main(argv: list[str] | None = None) -> int:
                 auth=auth,
             )
             try:
+                if args.verify_model:
+                    if not args.model or not args.reasoning_effort:
+                        raise ValueError("--verify-model 需要同时指定 --model 和 --reasoning-effort。")
+                    print("正在实际验证模型与推理档位...", flush=True)
+                    client.verify_model(args.model, args.reasoning_effort)
                 print("正在获取当前订阅可用模型...", flush=True)
                 model, effort = _choose_configuration(
                     client.list_models(),

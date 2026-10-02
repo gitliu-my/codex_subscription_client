@@ -53,6 +53,8 @@ class SettingsStoreTests(unittest.TestCase):
         self.assertNotEqual(config["api_key"], "codex-local-translate")
         self.assertGreaterEqual(len(config["api_key"]), 32)
         self.assertEqual(config["max_concurrency"], 10)
+        self.assertEqual(config["model"], "gpt-5.6-luna")
+        self.assertEqual(config["reasoning_effort"], "low")
 
 
 if __name__ == "__main__":

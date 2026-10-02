@@ -3,6 +3,7 @@ from __future__ import annotations
 """Shared local settings for terminal and dashboard entry points."""
 
 import json
+import hashlib
 import os
 import secrets
 import tempfile
@@ -11,8 +12,8 @@ from typing import Any
 
 
 DEFAULT_SETTINGS_PATH = Path.home() / ".codex_subscription" / "settings.json"
-DEFAULT_MODEL = "gpt-5.6-luna"
-DEFAULT_REASONING_EFFORT = "low"
+DEFAULT_MODEL = "gpt-6-luna"
+DEFAULT_REASONING_EFFORT = "high"
 DEFAULT_MAX_CONCURRENCY = 10
 REASONING_EFFORTS = (
     "none",
@@ -24,6 +25,54 @@ REASONING_EFFORTS = (
     "max",
     "ultra",
 )
+
+
+class VerifiedModelStore:
+    """Explicit inference probes, scoped to an account and backend, not entitlements."""
+
+    def __init__(self, path: Path | None = None) -> None:
+        self.path = path or DEFAULT_SETTINGS_PATH.with_name("verified_models.json")
+
+    def _load(self) -> dict[str, Any]:
+        try:
+            value = json.loads(self.path.read_text(encoding="utf-8"))
+            return value if isinstance(value, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    @staticmethod
+    def _scope(account: str, backend: str) -> str:
+        return hashlib.sha256(json.dumps([account, backend]).encode()).hexdigest()
+
+    def models(self, account: str, backend: str) -> dict[str, list[str]]:
+        entries = self._load().get(self._scope(account, backend), {})
+        if not isinstance(entries, dict):
+            return {}
+        return {
+            model: list(dict.fromkeys(efforts))
+            for model, efforts in entries.items()
+            if isinstance(model, str) and model and isinstance(efforts, list)
+            and efforts and all(isinstance(e, str) and e in REASONING_EFFORTS for e in efforts)
+        }
+
+    def record(self, account: str, backend: str, model: str, effort: str) -> None:
+        if not model or effort not in REASONING_EFFORTS:
+            raise ValueError("模型名称或推理档位无效。")
+        value = self._load()
+        entries = self.models(account, backend)
+        entries[model] = list(dict.fromkeys([*entries.get(model, []), effort]))
+        value[self._scope(account, backend)] = entries
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix=".verified-models-", dir=self.path.parent)
+        temporary = Path(name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(value, handle, ensure_ascii=False, indent=2)
+                handle.write("\n")
+            os.replace(temporary, self.path)
+        except Exception:
+            temporary.unlink(missing_ok=True)
+            raise
 
 
 class SettingsStore:
