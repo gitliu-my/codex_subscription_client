@@ -261,7 +261,10 @@ class ApiKeyStore:
                 try:
                     stored_secret = self.secret_store.get(record.id)
                 except ValueError:
-                    stored_secret = None
+                    # A locked Keychain is not evidence of a missing secret. Existing
+                    # hash-based authentication remains valid; explicit reveal/create
+                    # can report Keychain access errors without blocking dashboard startup.
+                    return record
                 if stored_secret != secret:
                     self.secret_store.put(record.id, secret)
             return record

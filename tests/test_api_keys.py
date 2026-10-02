@@ -91,6 +91,23 @@ class ApiKeyStoreTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "不能删除"):
                 store.delete(first.id)
 
+    def test_locked_keychain_does_not_rewrite_existing_key_or_block_startup(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            secrets = MemorySecretStore()
+            store = ApiKeyStore(Path(directory) / "api_keys.db", secrets)
+            secret = "legacy-local-api-key-1234567890"
+            record = store.ensure_legacy_key(secret)
+            def inaccessible(*args):
+                raise ValueError("Keychain is locked")
+            def forbidden_write(*args):
+                self.fail("Existing credentials must not be rewritten on access failure")
+            secrets.get = inaccessible
+            secrets.put = forbidden_write
+            self.assertEqual(store.ensure_legacy_key(secret).id, record.id)
+            self.assertIsNotNone(store.authenticate(secret))
+            with self.assertRaises(ValueError):
+                store.reveal(record.id)
+
     def test_rename_and_delete_remove_metadata_and_secret(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             secrets = MemorySecretStore()
