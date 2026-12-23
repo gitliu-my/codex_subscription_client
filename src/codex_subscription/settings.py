@@ -24,6 +24,7 @@ REASONING_EFFORTS = (
     "xhigh",
     "max",
     "ultra",
+    "persistent",
 )
 
 

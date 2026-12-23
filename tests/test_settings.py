@@ -10,6 +10,17 @@ from codex_subscription.settings import SettingsStore
 
 
 class SettingsStoreTests(unittest.TestCase):
+    def test_persistent_effort_survives_reload_with_existing_key(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.json"
+            store = SettingsStore(path)
+            original = store.update(port=9123)
+            store.update(model="gpt-6.3-astra", reasoning_effort="persistent")
+            self.assertEqual(
+                SettingsStore(path).load(),
+                {**original, "model": "gpt-6.3-astra", "reasoning_effort": "persistent"},
+            )
+
     def test_update_preserves_unrelated_settings(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "settings.json"

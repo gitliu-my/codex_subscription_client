@@ -2,9 +2,11 @@ from __future__ import annotations
 
 """Small local OpenAI-compatible HTTP facade for the subscription client."""
 
+import base64
 import json
 import os
 import secrets
+import sqlite3
 import threading
 import time
 import uuid
@@ -12,9 +14,12 @@ from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Iterator
 
-from .api_keys import ApiKeyRecord, ApiKeyStore
+from .api_keys import ApiKeyRecord, ApiKeyStore, _fingerprint
+from .meter import Meter
+from .metrics import Observation, ROUTES
 from .auth import CodexOAuthError
 from .client import CodexBackendError, CodexResponse, CodexSubscriptionClient
+from .cluster import RemoteMeter, configured_meter
 from .responses_compat import (
     ResponsesCompatibilityError,
     ignored_fields_header,
@@ -24,8 +29,9 @@ from .settings import DEFAULT_MAX_CONCURRENCY
 
 
 class SubscriptionApi:
-    def __init__(self, client: CodexSubscriptionClient) -> None:
+    def __init__(self, client: CodexSubscriptionClient, trace: Observation | None = None) -> None:
         self.client = client
+        self.trace = trace
 
     def models(self, api_key: ApiKeyRecord | None = None) -> dict[str, Any]:
         models = self.client.list_models()
@@ -69,6 +75,21 @@ class SubscriptionApi:
             instructions=instructions,
             extra_body=extra_body,
         )
+
+    def generate_image(self, body: dict[str, Any]) -> dict[str, Any]:
+        tool = _image_generation_tool(body)
+        model, effort = _requested_model_effort(
+            body, self.client.model, self.client.reasoning_effort, responses_api=False
+        )
+        result = self._request_client(model, effort).create_response(
+            input_items=_normalize_responses_input(body["prompt"]),
+            tools=[tool],
+            extra_body={
+                "tool_choice": {"type": "image_generation"},
+                "parallel_tool_calls": False,
+            },
+        )
+        return _image_generation_body(result, tool["output_format"])
 
     def _responses_request(
         self, body: dict[str, Any]
@@ -164,11 +185,13 @@ class SubscriptionApi:
             backend_url=self.client.backend_url,
             models_url=self.client.models_url,
             client_profile=self.client.client_profile,
+            event_observer=self.trace.observe if self.trace else None,
         )
 
 
 class SubscriptionApiServer(ThreadingHTTPServer):
     daemon_threads = True
+    request_queue_size = 64
 
     def __init__(
         self,
@@ -179,6 +202,7 @@ class SubscriptionApiServer(ThreadingHTTPServer):
         allowed_origins: tuple[str, ...] | None = None,
         max_concurrency: int | None = None,
         queue_timeout_seconds: float = 30,
+        meter: Meter | RemoteMeter | None = None,
     ) -> None:
         if address[0] not in {"127.0.0.1", "localhost"}:
             raise ValueError("Local API may only bind to 127.0.0.1 or localhost")
@@ -206,10 +230,30 @@ class SubscriptionApiServer(ThreadingHTTPServer):
         self.max_concurrency = effective_max_concurrency
         self.queue_timeout_seconds = queue_timeout_seconds
         self.request_slots = threading.BoundedSemaphore(effective_max_concurrency)
+        self.meter = meter or (Meter(api_keys) if api_keys else None)
+        self.node = getattr(self.meter, "node", "local")
+        self._started = time.monotonic()
+        self._lock = threading.Lock()
+        self.waiting = self.active = 0
+        if self.meter and self.node != "local":
+            self.meter.start_heartbeat(self.snapshot)
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return dict(active=self.active, waiting=self.waiting, capacity=self.max_concurrency,
+                        healthy=self.node == "local" or self.meter.healthy(),
+                        uptime=int(time.monotonic() - self._started), node=self.node,
+                        dropped=self.meter.dropped if self.meter else 0)
+
+    def server_close(self) -> None:
+        super().server_close()
+        if self.meter:
+            self.meter.close()
 
 
 class SubscriptionApiHandler(BaseHTTPRequestHandler):
     server: SubscriptionApiServer
+    trace: Observation | None = None
 
     def do_OPTIONS(self) -> None:  # noqa: N802
         if self.headers.get("Origin") and not self._allowed_cors_origin():
@@ -222,12 +266,15 @@ class SubscriptionApiHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         if self.path == "/health":
+            if self.server.node != "local" and not self.server.meter.healthy():
+                self._json(503, {"status": "unavailable"})
+                return
             self._json(200, {"status": "ok"})
             return
         if not self._authorized():
             return
         if self.path == "/__csub/status":
-            self._json(200, {"status": "running", "pid": os.getpid()})
+            self._json(200, {"status": "running", "pid": os.getpid(), **self.server.snapshot()})
             return
         if self.path == "/v1/models":
             self._call(
@@ -239,6 +286,18 @@ class SubscriptionApiHandler(BaseHTTPRequestHandler):
         self._error(404, "Not found")
 
     def do_POST(self) -> None:  # noqa: N802
+        if self.path in ROUTES and self.server.meter:
+            self.trace = Observation("", self.path, self.server.node)
+        try:
+            self._post()
+        except (BrokenPipeError, ConnectionResetError):
+            if self.trace:
+                self.trace.outcome = "cancelled"
+        finally:
+            if self.trace:
+                self.server.meter.finish(self.trace)
+
+    def _post(self) -> None:
         if not self._authorized():
             return
         if self.path == "/__csub/stop":
@@ -251,6 +310,13 @@ class SubscriptionApiHandler(BaseHTTPRequestHandler):
             self._error(400, str(exc))
             return
 
+        api = self.server.api
+        if self.trace:
+            self.trace.request(body, *_requested_model_effort(
+                body, api.client.model, api.client.reasoning_effort,
+                responses_api=self.path == "/v1/responses",
+            ))
+            api = SubscriptionApi(api.client, self.trace)
         if self.path == "/v1/responses":
             if not self._policy_authorized(body, responses_api=True):
                 return
@@ -265,23 +331,27 @@ class SubscriptionApiHandler(BaseHTTPRequestHandler):
             )
             if body.get("stream") is True:
                 self._stream(
-                    self.server.api.responses_stream,
+                    api.responses_stream,
                     body,
                     response_headers=response_headers,
                 )
             else:
                 self._call(
-                    lambda: self.server.api.responses(body),
+                    lambda: api.responses(body),
                     response_headers=response_headers,
                 )
+            return
+        if self.path == "/v1/images/generations":
+            if self._policy_authorized(body, responses_api=False):
+                self._call(lambda: api.generate_image(body))
             return
         if self.path == "/v1/chat/completions":
             if not self._policy_authorized(body, responses_api=False):
                 return
             if body.get("stream") is True:
-                self._stream(self.server.api.chat_completions_stream, body)
+                self._stream(api.chat_completions_stream, body)
             else:
-                self._call(lambda: self.server.api.chat_completions(body))
+                self._call(lambda: api.chat_completions(body))
             return
         self._error(404, "Not found")
 
@@ -296,12 +366,13 @@ class SubscriptionApiHandler(BaseHTTPRequestHandler):
             result = operation()
         except (CodexOAuthError, CodexBackendError, ValueError) as exc:
             upstream_error = isinstance(exc, (CodexOAuthError, CodexBackendError))
+            self._mark_failure(exc)
             self._error(502 if upstream_error else 400, str(exc))
             return
         else:
             self._json(200, result, response_headers=response_headers)
         finally:
-            self.server.request_slots.release()
+            self._release_slot()
 
     def _stream(
         self,
@@ -334,8 +405,11 @@ class SubscriptionApiHandler(BaseHTTPRequestHandler):
             if not started:
                 self._error(502, "Codex backend returned an empty event stream")
         except (BrokenPipeError, ConnectionResetError):
+            if self.trace:
+                self.trace.outcome = "cancelled"
             return
         except (CodexOAuthError, CodexBackendError, ValueError) as exc:
+            self._mark_failure(exc)
             if not started:
                 upstream_error = isinstance(exc, (CodexOAuthError, CodexBackendError))
                 self._error(502 if upstream_error else 400, str(exc))
@@ -353,16 +427,62 @@ class SubscriptionApiHandler(BaseHTTPRequestHandler):
                 except (BrokenPipeError, ConnectionResetError):
                     pass
         finally:
-            if events is not None:
-                close = getattr(events, "close", None)
-                if callable(close):
-                    close()
-            self.server.request_slots.release()
+            try:
+                if events is not None:
+                    close = getattr(events, "close", None)
+                    if callable(close):
+                        close()
+            finally:
+                self._release_slot()
+
+    def _mark_failure(self, exc: Exception) -> None:
+        if not self.trace:
+            return
+        if isinstance(exc, ValueError):
+            self.trace.outcome = "invalid"
+            self.trace.started = False
+        elif isinstance(exc.__cause__, TimeoutError) or "timed out" in str(exc).lower():
+            self.trace.outcome = "timeout"
+        else:
+            self.trace.outcome = "upstream"
+            if isinstance(exc, CodexOAuthError):
+                self.trace.reason = "oauth"
+            elif "HTTP " in str(exc):
+                code = str(exc).partition("HTTP ")[2][:3]
+                if code.isdigit():
+                    self.trace.reason = "backend_" + code
+
+    def _release_slot(self) -> None:
+        self.server.request_slots.release()
+        with self.server._lock:
+            self.server.active -= 1
 
     def _acquire_request_slot(self) -> bool:
+        if self.trace:
+            try:
+                limit = self.server.meter.admit(self._authenticated_api_key, self.trace)
+            except (sqlite3.Error, OSError):
+                self._error(503, "Accounting service unavailable")
+                return False
+            if limit:
+                self.trace.reason = limit
+                self._error(403 if limit in ("expired", "revoked") else 429,
+                            f"API key limit reached: {limit}")
+                return False
+        started = time.monotonic()
+        with self.server._lock:
+            self.server.waiting += 1
         acquired = self.server.request_slots.acquire(
             timeout=self.server.queue_timeout_seconds
         )
+        with self.server._lock:
+            self.server.waiting -= 1
+            self.server.active += int(acquired)
+        if self.trace:
+            self.trace.queue_ms = round((time.monotonic() - started) * 1000)
+            self.trace.started = acquired
+            if not acquired:
+                self.trace.reason = "capacity"
         if not acquired:
             self._error(
                 429,
@@ -382,12 +502,29 @@ class SubscriptionApiHandler(BaseHTTPRequestHandler):
         provided = self.headers.get("Authorization", "")
         if provided.startswith("Bearer "):
             token = provided.removeprefix("Bearer ")
+            if not token.isascii():
+                self._error(401, "Invalid local API key")
+                return False
             if self.path.startswith("/__csub/"):
                 if secrets.compare_digest(token, self.server.api_key):
                     return True
             else:
-                record = self.server.api_keys.authenticate(token)
+                try:
+                    if self.server.meter:
+                        record = self.server.meter.lookup(_fingerprint(token))
+                    else:
+                        record = self.server.api_keys.authenticate(token)
+                except (sqlite3.Error, OSError):
+                    self._error(503, "Authentication service unavailable")
+                    return False
                 if record is not None:
+                    if self.trace:
+                        self.trace.key_id = record.id
+                    if record.limits.get("expires_at", float("inf")) <= time.time():
+                        if self.trace:
+                            self.trace.reason = "expired"
+                        self._error(403, "API key expired")
+                        return False
                     self._authenticated_api_key = record
                     return True
         self._error(401, "Invalid local API key")
@@ -453,6 +590,17 @@ class SubscriptionApiHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(encoded)
 
+    def send_response(self, code: int, message: str | None = None) -> None:
+        super().send_response(code, message)
+        if self.trace:
+            self.trace.status = code
+            if self.trace.outcome == "internal":
+                self.trace.outcome = {
+                    200: "success", 400: "invalid", 401: "denied", 403: "denied",
+                    429: "limited", 502: "upstream", 503: "unavailable",
+                }.get(code, "internal")
+            self.send_header("X-Request-ID", self.trace.rid)
+
     def _error(self, status: int, message: str) -> None:
         self._json(
             status,
@@ -480,7 +628,7 @@ class SubscriptionApiHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header(
-            "Access-Control-Expose-Headers", "X-Csub-Ignored-Request-Fields"
+            "Access-Control-Expose-Headers", "X-Csub-Ignored-Request-Fields, X-Request-ID"
         )
 
     def _allowed_cors_origin(self) -> str | None:
@@ -522,6 +670,7 @@ def serve(
         api_key=effective_api_key,
         api_keys=api_keys,
         max_concurrency=max_concurrency,
+        meter=configured_meter(),
     )
     print(f"Codex subscription API listening on http://{host}:{port}")
     if show_api_key:
@@ -576,6 +725,79 @@ def _requested_model_effort(
     else:
         effort = _optional_string(body.get("reasoning_effort")) or effort
     return model, effort
+
+
+def _image_generation_tool(body: dict[str, Any]) -> dict[str, Any]:
+    """Allow only options supported by the single-image Responses adapter."""
+    allowed = {
+        "prompt", "model", "reasoning_effort", "n", "stream", "response_format",
+        "quality", "size", "output_format", "background", "output_compression",
+    }
+    unknown = sorted(set(body) - allowed)
+    if unknown:
+        raise ValueError(f"Unsupported image parameter(s): {', '.join(unknown)}")
+    for key in ("prompt", "model", "reasoning_effort"):
+        if key != "prompt" and body.get(key) is None:
+            continue
+        value = body.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"{key} must be a non-empty string")
+    count = body.get("n")
+    if count is not None and (type(count) is not int or count != 1):
+        raise ValueError("Only n=1 is supported")
+    if body.get("stream") is not None and body["stream"] is not False:
+        raise ValueError("Image streaming is not supported")
+    if body.get("response_format") not in (None, "b64_json"):
+        raise ValueError("Only response_format=b64_json is supported")
+
+    tool: dict[str, Any] = {"type": "image_generation", "output_format": "png"}
+    for name, choices in (
+        ("size", ("auto", "1024x1024", "1536x1024", "1024x1536")),
+        ("quality", ("auto", "low", "medium", "high")),
+        ("output_format", ("png", "jpeg", "webp")),
+        ("background", ("auto", "opaque", "transparent")),
+    ):
+        value = body.get(name)
+        if value is not None:
+            if value not in choices:
+                raise ValueError(f"{name} must be one of {', '.join(choices)}")
+            tool[name] = value
+    if tool["output_format"] == "jpeg" and tool.get("background") == "transparent":
+        raise ValueError("Transparent backgrounds require png or webp")
+    compression = body.get("output_compression")
+    if compression is not None:
+        if tool["output_format"] == "png":
+            raise ValueError("output_compression requires jpeg or webp")
+        if type(compression) is not int or not 0 <= compression <= 100:
+            raise ValueError("output_compression must be an integer from 0 to 100")
+        tool["output_compression"] = compression
+    return tool
+
+
+def _image_generation_body(result: CodexResponse, output_format: str) -> dict[str, Any]:
+    for item in result.output_items:
+        if item.get("type") != "image_generation_call":
+            continue
+        if item.get("status") not in (None, "completed"):
+            continue
+        encoded = item.get("result")
+        if not isinstance(encoded, str) or not encoded:
+            continue
+        try:
+            image = base64.b64decode(encoded, validate=True)
+        except ValueError as exc:
+            raise CodexBackendError("Invalid base64 in generated image") from exc
+        if not (
+            (output_format == "png" and image.startswith(b"\x89PNG\r\n\x1a\n"))
+            or (output_format == "jpeg" and image.startswith(b"\xff\xd8\xff"))
+            or (output_format == "webp" and image[:4] == b"RIFF" and image[8:12] == b"WEBP")
+        ):
+            raise CodexBackendError(f"Expected a {output_format} image from the backend")
+        data = {"b64_json": encoded}
+        if isinstance(item.get("revised_prompt"), str):
+            data["revised_prompt"] = item["revised_prompt"]
+        return {"created": int(time.time()), "data": [data]}
+    raise CodexBackendError("The backend returned no completed image")
 
 
 def _normalize_responses_input(value: Any) -> list[dict[str, Any]]:

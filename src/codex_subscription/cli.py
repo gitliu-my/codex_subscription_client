@@ -3,11 +3,13 @@ from __future__ import annotations
 """Command-line interface for browser login and connectivity checks."""
 
 import argparse
+import json
 import os
 import sys
 from collections.abc import Callable, Sequence
 from typing import Any
 
+from . import __version__
 from .api_keys import ApiKeyStore
 from .auth import CodexOAuth, CodexOAuthError, is_headless_environment
 from .client import (
@@ -16,6 +18,7 @@ from .client import (
     SubscriptionModel,
 )
 from .server import serve
+from .cluster import HubServer, hub_token
 from .service import (
     probe_api,
     restart_api_service,
@@ -32,6 +35,7 @@ def main(argv: list[str] | None = None) -> int:
         prog="csub",
         description="Use Codex models through ChatGPT subscription OAuth."
     )
+    parser.add_argument("--version", action="version", version=f"csub {__version__}")
     subparsers = parser.add_subparsers(dest="command")
 
     login_parser = subparsers.add_parser(
@@ -58,6 +62,8 @@ def main(argv: list[str] | None = None) -> int:
     subparsers.add_parser("start", help="Start the shared API in the background.")
     subparsers.add_parser("stop", help="Stop the shared background API.")
     subparsers.add_parser("restart", help="Restart the shared background API.")
+    hub = subparsers.add_parser("hub", help="Run the optional local metering coordinator.")
+    hub.add_argument("--port", type=int, default=8330)
     models_parser = subparsers.add_parser(
         "models", help="List models exposed to this subscription and client profile."
     )
@@ -108,6 +114,9 @@ def main(argv: list[str] | None = None) -> int:
         help="Allow every model and reasoning effort.",
     )
     key_reveal = key_subparsers.add_parser("reveal", help="Reveal an API key.")
+    limits = key_subparsers.add_parser("limits", help="Show or replace limits; {} clears limits.")
+    limits.add_argument("key", help="Key ID or prefix.")
+    limits.add_argument("--set", metavar="JSON", help="Replace limits; expires_at is Unix seconds.")
     key_reveal.add_argument("key", help="Key ID or prefix.")
     key_rename = key_subparsers.add_parser("rename", help="Rename an API key.")
     key_rename.add_argument("key", help="Key ID or prefix.")
@@ -206,6 +215,15 @@ def main(argv: list[str] | None = None) -> int:
 
     auth = CodexOAuth()
     try:
+        if args.command == "hub":
+            with HubServer(args.port, ApiKeyStore(), hub_token(create=True)) as hub_server:
+                print(f"csub hub listening on 127.0.0.1:{hub_server.server_port}", flush=True)
+                try:
+                    hub_server.serve_forever()
+                except KeyboardInterrupt:
+                    pass
+            return 0
+
         if args.command == "login":
             manual = args.manual or is_headless_environment()
             if manual:
@@ -325,6 +343,11 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"id: {record.id}")
                 print(f"key: {secret}")
                 print(f"permissions: {_format_key_permissions(record.permissions)}")
+                return 0
+            if args.key_command == "limits":
+                record = (keys.set_limits(args.key, json.loads(args.set))
+                          if args.set is not None else keys.get(args.key))
+                print(json.dumps(record.limits))
                 return 0
             if args.key_command == "reveal":
                 print(keys.reveal(args.key))

@@ -6,6 +6,7 @@ import errno
 import json
 import http.cookies
 import secrets
+import sqlite3
 import threading
 import time
 import urllib.error
@@ -17,6 +18,8 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from .api_keys import ApiKeyStore
+from .reports import Reports
+from . import platform_ui
 from .auth import CodexOAuth, CodexOAuthError
 from .client import (
     CodexBackendError,
@@ -25,6 +28,11 @@ from .client import (
 )
 from .service import probe_api, start_api_service, stop_api_service
 from .settings import DEFAULT_SETTINGS_PATH, REASONING_EFFORTS, SettingsStore
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
 
 
 class DashboardController:
@@ -39,11 +47,19 @@ class DashboardController:
         self.config = self.settings.load_or_create()
         self.api_keys = api_keys or ApiKeyStore()
         self.api_keys.ensure_legacy_key(self.config["api_key"])
+        self.reports = Reports(self.api_keys)
+        self._local = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
     def state(self) -> dict[str, Any]:
         status = self.auth.status()
         api_status = probe_api(self.config)
+        runtime = api_status.runtime or {}
+        worker = bool(runtime.get("node") and runtime.get("node") != "local")
+        with self.api_keys._connection() as db:
+            central = bool(db.execute("SELECT 1 FROM nodes WHERE seen>? LIMIT 1",
+                                      (time.time() - 20,)).fetchone())
         return {
+            "scope": "hub" if central else "worker" if worker else "local",
             "auth": {
                 "logged_in": status.logged_in,
                 "expired": status.expired,
@@ -63,10 +79,12 @@ class DashboardController:
                 "running": api_status.state == "running",
                 "port_in_use": api_status.state != "stopped",
                 "pid": api_status.pid,
+                "runtime": api_status.runtime or {},
                 "url": self.api_url(),
             },
-            "config": dict(self.config),
+            "config": {k: v for k, v in self.config.items() if k != "api_key"},
             "api_keys": self.api_keys.list_public(),
+            "balances": self.reports.limits(),
             "reasoning_efforts": list(REASONING_EFFORTS),
         }
 
@@ -89,9 +107,17 @@ class DashboardController:
                 "default_reasoning_effort": model.default_reasoning_effort,
                 "supported_reasoning_efforts": list(model.supported_reasoning_efforts),
                 "input_modalities": list(model.input_modalities),
+                "verified_capabilities": list(model.verified_capabilities),
             }
             for model in client.list_models()
         ]
+
+    def verify(self, body: dict) -> dict:
+        self._client(allow_login=False).verify_model(
+            str(body.get("model") or ""), str(body.get("effort") or ""),
+            str(body.get("capability") or ""),
+        )
+        return {"ok": True}
 
     def start_api(self, value: dict[str, Any]) -> dict[str, Any]:
         if not self.auth.status().logged_in:
@@ -226,7 +252,9 @@ class DashboardController:
                     image_tool=image_tool,
                     max_output_tokens=max_output_tokens,
                 )
-            status, response_body = self._local_api_request(endpoint, request_body)
+            status, response_body = self._local_api_request(
+                endpoint, request_body, self._test_credential(value)
+            )
 
         duration_ms = round((time.monotonic() - started) * 1000)
         result_format = api_format if mode == "local_api" else "responses"
@@ -297,7 +325,7 @@ class DashboardController:
                     image_tool=image_tool,
                     max_output_tokens=max_output_tokens,
                 )
-            events = self._local_api_stream(endpoint, request_body)
+            events = self._local_api_stream(endpoint, request_body, self._test_credential(value))
 
         request_summary = _summarize_data_urls(request_body)
         yield {
@@ -400,21 +428,29 @@ class DashboardController:
         path = "responses" if api_format == "responses" else "chat/completions"
         return f"http://{self.config['host']}:{self.config['port']}/v1/{path}"
 
+    def _test_credential(self, value: dict) -> str:
+        app = value.get("test_key")
+        if isinstance(app, str) and app:
+            if not app.isascii() or not app.isprintable() or " " in app:
+                raise ValueError("应用 Key 无效。")
+            return app
+        return self.config["api_key"]
+
     def _local_api_request(
-        self, endpoint: str, body: dict[str, Any]
+        self, endpoint: str, body: dict[str, Any], credential: str
     ) -> tuple[int, dict[str, Any]]:
         request = urllib.request.Request(
             endpoint,
             data=json.dumps(body).encode("utf-8"),
             method="POST",
             headers={
-                "Authorization": f"Bearer {self.config['api_key']}",
+                "Authorization": f"Bearer {credential}",
                 "Content-Type": "application/json",
                 "Accept": "application/json",
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=240) as response:
+            with self._local.open(request, timeout=240) as response:
                 value = json.loads(response.read().decode("utf-8"))
                 status = response.status
         except urllib.error.HTTPError as exc:
@@ -433,20 +469,20 @@ class DashboardController:
         return status, value
 
     def _local_api_stream(
-        self, endpoint: str, body: dict[str, Any]
+        self, endpoint: str, body: dict[str, Any], credential: str
     ) -> Iterator[dict[str, Any]]:
         request = urllib.request.Request(
             endpoint,
             data=json.dumps(body).encode("utf-8"),
             method="POST",
             headers={
-                "Authorization": f"Bearer {self.config['api_key']}",
+                "Authorization": f"Bearer {credential}",
                 "Content-Type": "application/json",
                 "Accept": "text/event-stream",
             },
         )
         try:
-            response = urllib.request.urlopen(request, timeout=240)
+            response = self._local.open(request, timeout=240)
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
             try:
@@ -526,7 +562,7 @@ class DashboardController:
         self.config = self.settings.save(self.config)
 
     def _validated_config(self, value: dict[str, Any]) -> dict[str, Any]:
-        return self.settings.validate(value)
+        return self.settings.validate({**value, "api_key": self.config["api_key"]})
 
 
 class DashboardServer(ThreadingHTTPServer):
@@ -583,6 +619,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
             "/api/keys/rename": lambda: self.server.controller.rename_api_key(body),
             "/api/keys/enabled": lambda: self.server.controller.set_api_key_enabled(body),
             "/api/keys/permissions": lambda: self.server.controller.set_api_key_permissions(body),
+            "/api/keys/limits": lambda: self.server.controller.api_keys.set_limits(
+                str(body.get("id") or ""), body.get("limits")
+            ).public(),
+            "/api/reports": lambda: self.server.controller.reports.query(body),
+            "/api/prices": lambda: self.server.controller.reports.price(body),
+            "/api/verify": lambda: self.server.controller.verify(body),
+            "/api/nodes": lambda: self.server.controller.reports.drain(body),
             "/api/keys/delete": lambda: self.server.controller.delete_api_key(body),
             "/api/test": lambda: self.server.controller.test(body),
         }
@@ -602,6 +645,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def _call(self, operation: Callable[[], Any]) -> None:
         try:
             self._json(200, operation())
+        except sqlite3.Error:
+            self._json(503, {"error": "本地数据库暂不可用。"})
         except (CodexOAuthError, CodexBackendError, OSError, ValueError) as exc:
             self._json(400, {"error": str(exc)})
 
@@ -1219,12 +1264,13 @@ body{background:#fff;color:var(--ink)}
 @media(max-width:1240px){:root{--inspector-width:360px}.topbar{width:218px}.page{margin-left:218px}.workspace{grid-template-columns:minmax(560px,1fr) var(--inspector-width)}.lab-head{padding:18px 22px}.composer{padding:22px}.mode-stack{gap:8px}.segmented span{padding:0 11px}.control-panel .control-section{padding:22px 20px}.metrics{grid-template-columns:repeat(4,minmax(54px,1fr))}.metrics>div:nth-child(5){grid-column:1/3}.metrics>div:nth-child(6){grid-column:3/5}.metrics>div:nth-child(7){grid-column:1}.metrics>div:nth-child(8){grid-column:2}}
 @media(max-width:980px){:root{--inspector-width:0px}.topbar{position:static;width:auto;height:auto;border-right:0;border-bottom:1px solid #263a49}.topbar-inner{display:grid;height:auto;min-height:0;grid-template-columns:1fr auto}.brand{padding:18px 20px}.brand h1{font-size:26px}.app-nav{grid-column:2;grid-row:1;display:flex;width:auto;flex-direction:row;padding:10px}.app-nav-button{width:auto;padding:0 13px;border-left:0;border-bottom:3px solid transparent}.app-nav-button.active{border-left:0;border-bottom-color:#2f8eff}.sidebar-stack{grid-column:1/-1;display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:0;padding:0 12px 12px}.sidebar-card+.sidebar-card{margin:0}.auth-profile-popover{top:calc(100% + 9px);right:-10px;bottom:auto;left:auto}.page{margin-left:0}.workspace{grid-template-columns:1fr}.lab{order:1;min-height:0;border-right:0}.lab-head{width:100%}.control-panel{order:2;position:static;max-height:none;min-height:0;padding-top:0;border-top:1px solid var(--line)}.control-panel .control-section{padding:22px}.metrics{grid-template-columns:repeat(8,minmax(58px,1fr))}.metrics>div:nth-child(n){grid-column:auto;margin-top:0}.service-config-layout{grid-template-columns:1fr}.service-config-block{border-right:0;border-bottom:1px solid var(--line)}.service-config-block,.service-endpoints{padding:24px}}
 @media(max-width:700px){.topbar-inner{display:flex}.brand{padding:17px 18px 10px}.app-nav{width:100%;padding:6px 10px;flex-wrap:wrap}.app-nav-button{flex:1 1 30%;padding:0 8px;text-align:center}.sidebar-stack{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px;padding:4px 10px 10px}.sidebar-card{min-width:0;padding:9px}.sidebar-card .button{min-width:46px;padding:5px 8px}.lab-head{align-items:flex-start;flex-direction:column;padding:18px}.lab-title h2{font-size:20px}.mode-stack{width:100%;margin:16px 0 0;flex-direction:column}.segmented{display:flex;width:100%}.segmented label{flex:1}.segmented span{justify-content:center}.composer{padding:18px}.media-column{grid-template-columns:1fr}.upload-zone,.image-output-control,.image-list{grid-column:1;grid-row:auto}.image-output-control{min-height:42px}.runbar{padding:14px 18px}.result-area{min-height:340px}.tabs,.result-view{padding-left:18px;padding-right:18px}.control-panel .two-fields{grid-template-columns:1fr}.metrics{grid-template-columns:repeat(2,1fr)}.metrics>div:nth-child(n){grid-column:auto!important}.service-page-head{align-items:flex-start;flex-direction:column;padding:18px}.service-page-head h2{font-size:20px}.service-config-block,.service-endpoints{padding:20px 18px}.service-config-block .two-fields{grid-template-columns:1fr}.key-head{padding:20px 18px}.key-columns{padding:10px 18px}.key-list{padding:0 18px 8px}}
+''' + platform_ui.STYLES + r'''
 </style>
 </head>
 <body>
 <header class="topbar"><div class="topbar-inner">
-  <div class="brand"><h1>csub</h1><div class="brand-copy"><strong>Codex Subscription</strong><p>Local model gateway</p></div></div>
-  <nav class="app-nav" aria-label="管理页面"><button class="app-nav-button active" data-app-view="service" aria-controls="serviceView" aria-selected="true" onclick="showAppView('service')">API 控制台</button><button class="app-nav-button" data-app-view="console" aria-controls="consoleView" aria-selected="false" onclick="showAppView('console')">API 调试台</button><button class="app-nav-button" data-app-view="keys" aria-controls="keysView" aria-selected="false" onclick="showAppView('keys')">API Keys</button></nav>
+  <div class="brand"><h1><svg class="pi" aria-hidden="true"><use href="#iWaypoints"/></svg>csub</h1><div class="brand-copy"><strong>Codex Subscription</strong><p>Local model gateway</p></div></div>
+''' + platform_ui.NAV + r'''
   <div class="sidebar-stack">
     <section class="sidebar-card service-card"><div class="sidebar-control"><div class="sidebar-state"><span id="serverDot" class="dot"></span><strong id="serverLabel">API 已停止</strong></div><button id="serverToggleBtn" class="button primary" onclick="toggleServer()">启动</button></div></section>
     <section class="sidebar-card auth-card"><div class="sidebar-control"><div id="authProfileWrap" class="auth-profile-wrap"><button id="authProfileBtn" class="auth-profile-trigger" type="button" aria-expanded="false" onclick="toggleAuthProfile(event)" disabled><strong id="authDisplayName">ChatGPT</strong><span id="authText" class="sidebar-auth-state">未登录</span></button><div id="authProfilePopover" class="auth-profile-popover" role="dialog" aria-label="ChatGPT 账号详情"><div class="auth-profile-head"><strong id="profileDisplayName">ChatGPT</strong><span>当前登录账号</span></div><dl class="auth-profile-details"><dt>邮箱</dt><dd id="profileEmail">-</dd><dt>订阅</dt><dd id="profilePlan">-</dd><dt>Account ID</dt><dd><code id="profileAccountId">-</code></dd></dl></div></div><button id="authToggleBtn" class="button" onclick="toggleAuth()">登录</button></div></section>
@@ -1232,12 +1278,13 @@ body{background:#fff;color:var(--ink)}
 </div></header>
 <main class="page">
 <div id="notice" class="notice">正在读取本地状态...</div>
-<section id="serviceView" class="app-view">
+''' + platform_ui.PAGES + r'''
+<section id="serviceView" class="app-view" hidden>
 <div class="service-console">
-  <header class="service-page-head"><div><h2>API 控制台</h2><p>管理本地 OpenAI-compatible API 服务及其默认配置</p></div><div class="service-page-state"><span class="dot" id="servicePageDot"></span><strong id="servicePageStatus">读取中</strong></div></header>
+  <header class="service-page-head"><h2>服务配置</h2><div class="service-page-state"><span class="dot" id="servicePageDot"></span><strong id="servicePageStatus">读取中</strong></div></header>
   <div class="service-config-layout">
     <section class="service-config-block"><div class="section-title"><div><h2>服务配置</h2><p>应用配置时，正在运行的服务会自动重启</p></div></div><div class="two-fields"><div><label class="field-label" for="model">默认模型</label><select class="select" id="model"><option value="gpt-5.6-luna">gpt-5.6-luna</option></select></div><div><label class="field-label" for="effort">默认推理档位</label><select class="select" id="effort"></select></div></div><div class="two-fields"><div><label class="field-label" for="port">监听端口</label><input class="field" id="port" type="number" min="1" max="65535"></div><div><label class="field-label" for="maxConcurrency">最大并发</label><input class="field" id="maxConcurrency" type="number" min="1" max="32"></div></div><div class="actions config-actions"><button id="applyConfigBtn" class="button primary" onclick="applyConfig()">应用配置</button><button class="button" onclick="loadModels()">刷新模型</button></div></section>
-    <aside class="service-endpoints"><div class="section-title"><div><h2>接口地址</h2><p>地址由本机监听地址、端口和接口路径生成，不可直接编辑</p></div></div><div class="endpoint-item"><label>API Base URL</label><div class="endpoint-row"><code id="baseEndpoint">http://127.0.0.1:8317/v1</code><button class="button compact" onclick="copyEndpoint('baseEndpoint','Base URL')">复制</button></div></div><div class="endpoint-item"><label>Chat Completions</label><div class="endpoint-row"><code id="chatEndpoint">http://127.0.0.1:8317/v1/chat/completions</code><button class="button compact" onclick="copyEndpoint('chatEndpoint','Chat Completions 地址')">复制</button></div></div><div class="endpoint-item"><label>Responses</label><div class="endpoint-row"><code id="responsesEndpoint">http://127.0.0.1:8317/v1/responses</code><button class="button compact" onclick="copyEndpoint('responsesEndpoint','Responses 地址')">复制</button></div></div></aside>
+    <aside class="service-endpoints"><div class="section-title"><div><h2>接口地址</h2><p>地址由本机监听地址、端口和接口路径生成，不可直接编辑</p></div></div><div class="endpoint-item"><label>API Base URL</label><div class="endpoint-row"><code id="baseEndpoint">http://127.0.0.1:8317/v1</code><button class="button compact" onclick="copyEndpoint('baseEndpoint','Base URL')">复制</button></div></div><div class="endpoint-item"><label>Chat Completions</label><div class="endpoint-row"><code id="chatEndpoint">http://127.0.0.1:8317/v1/chat/completions</code><button class="button compact" onclick="copyEndpoint('chatEndpoint','Chat Completions 地址')">复制</button></div></div><div class="endpoint-item"><label>Responses</label><div class="endpoint-row"><code id="responsesEndpoint">http://127.0.0.1:8317/v1/responses</code><button class="button compact" onclick="copyEndpoint('responsesEndpoint','Responses 地址')">复制</button></div></div><div class="endpoint-item"><label>Images</label><div class="endpoint-row"><code id="imagesEndpoint">http://127.0.0.1:8317/v1/images/generations</code><button class="button compact" onclick="copyEndpoint('imagesEndpoint','Images 地址')">复制</button></div></div></aside>
   </div>
 </div>
 </section>
@@ -1250,7 +1297,7 @@ body{background:#fff;color:var(--ink)}
   <div class="result-area"><div class="tabs"><button class="tab active" data-view="output" onclick="showResult('output')">输出</button><button class="tab" data-view="response" onclick="showResult('response')">原始响应</button><button class="tab" data-view="request" onclick="showResult('request')">实际请求</button></div><div id="testResult" class="result-view output empty">运行测试后，结果会显示在这里。</div></div>
 </section>
 <aside class="panel control-panel">
-  <section class="control-section debug-settings"><div class="section-title"><div><h2>本次请求</h2><p>仅影响调试台发出的请求</p></div></div><div class="two-fields"><div><label class="field-label" for="testModel">模型</label><select class="select" id="testModel"><option value="gpt-5.6-luna">gpt-5.6-luna</option></select></div><div><label class="field-label" for="testEffort">推理档位</label><select class="select" id="testEffort"></select></div></div><div><label class="field-label" for="maxOutputTokens">Max output tokens</label><input class="field" id="maxOutputTokens" type="number" min="1" value="32000" disabled></div></section>
+  <section class="control-section debug-settings"><div class="section-title"><div><h2>本次请求</h2><p>仅影响调试台发出的请求</p></div></div><div class="two-fields"><div><label class="field-label" for="testModel">模型</label><select class="select" id="testModel"><option value="gpt-5.6-luna">gpt-5.6-luna</option></select></div><div><label class="field-label" for="testEffort">推理档位</label><select class="select" id="testEffort"></select></div></div><div><label class="field-label" for="maxOutputTokens">Max output tokens</label><input class="field" id="maxOutputTokens" type="number" min="1" value="32000" disabled></div><div id="testKeyGroup" hidden><label for="testKey" class="field-label">测试用应用 Key</label><input class="field" id="testKey" type="password" autocomplete="off" placeholder="默认使用本机 Key"></div></section>
   <section class="control-section metrics-section"><div class="section-title"><div><h2>请求指标</h2><p>最近一次调用的实时统计</p></div></div><div class="result-head"><div class="metrics"><div><span>状态</span><strong id="metricStatus">等待</strong></div><div><span>首字</span><strong id="metricFirstToken">-</strong></div><div><span>总耗时</span><strong id="metricDuration">-</strong></div><div><span>输出速率</span><strong id="metricRate">-</strong></div><div><span>Token（入 / 出 / 总）</span><strong id="metricUsage">-</strong></div><div><span>模型</span><strong id="metricModel">-</strong></div><div><span>输入图片</span><strong id="metricImages">0</strong></div><div><span>生成图片</span><strong id="metricGeneratedImages">0</strong></div></div></div></section>
 </aside>
 </div>
@@ -1270,16 +1317,35 @@ const $=id=>document.getElementById(id);let state=null,subscriptionModels=[],loa
 async function request(path,options={}){const response=await fetch(path,{credentials:'same-origin',headers:{'Content-Type':'application/json','X-Codex-Dashboard':'1'},...options});const data=await response.json();if(!response.ok)throw new Error(data.error||'请求失败');return data}
 async function streamRequest(path,payload,onEvent){const response=await fetch(path,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-Codex-Dashboard':'1'},body:JSON.stringify(payload)});if(!response.ok){let data={};try{data=await response.json()}catch{}throw new Error(data.error||`请求失败：HTTP ${response.status}`)}if(!response.body)throw new Error('当前浏览器无法读取流式响应。');const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='';const consume=()=>{const lines=buffer.split('\n');buffer=lines.pop()||'';for(const line of lines){if(line.trim())onEvent(JSON.parse(line))}};while(true){const{value,done}=await reader.read();buffer+=decoder.decode(value||new Uint8Array(),{stream:!done});consume();if(done)break}if(buffer.trim())onEvent(JSON.parse(buffer))}
 function notice(text,type='info'){clearTimeout(noticeTimer);$('notice').textContent=text;$('notice').className=`notice ${type==='error'?'error':type==='success'?'success':''}`.trim();const delay=type==='error'?3600:type==='success'?1800:0;if(delay)noticeTimer=setTimeout(()=>$('notice').classList.add('hidden'),delay)}
-function config(){return{host:'127.0.0.1',port:Number($('port').value),api_key:state.config.api_key,model:$('model').value,reasoning_effort:$('effort').value,max_concurrency:Number($('maxConcurrency').value)}}
+function config(){return{host:'127.0.0.1',port:Number($('port').value),model:$('model').value,reasoning_effort:$('effort').value,max_concurrency:Number($('maxConcurrency').value)}}
 function selected(name){return document.querySelector(`input[name="${name}"]:checked`)?.value}
-function viewFromHash(){return location.hash==='#console'?'console':location.hash==='#keys'?'keys':'service'}
-function showAppView(view,updateUrl=true){const target=['service','console','keys'].includes(view)?view:'service';$('serviceView').hidden=target!=='service';$('consoleView').hidden=target!=='console';$('keysView').hidden=target!=='keys';document.querySelectorAll('[data-app-view]').forEach(button=>{const active=button.dataset.appView===target;button.classList.toggle('active',active);button.setAttribute('aria-selected',String(active))});if(updateUrl&&location.hash!==`#${target}`)history.pushState(null,'',`#${target}`);window.scrollTo(0,0)}
+''' + platform_ui.SCRIPT + r'''
+function viewFromHash(){return location.hash.slice(1)||'overview'}
+function showAppView(view,updateUrl=true){
+ const target=Object.hasOwn(captions,view)||['service','console','keys'].includes(view)?view:'overview';
+ currentPage=target;
+ for(const id of ['service','console','keys'])$(id+'View').hidden=id!==target;
+ $('analyticsView').hidden=!captions[target];
+ $('platformTitle').textContent=captions[target]||'';
+ $('reportContent').replaceChildren();
+ document.querySelectorAll('[data-app-view]').forEach(button=>{
+   const active=button.dataset.appView===target;button.classList.toggle('active',active);button.setAttribute('aria-selected',String(active));
+   if(active&&window.innerWidth<=980)button.scrollIntoView({inline:'nearest',block:'nearest'})
+ });
+ if(updateUrl&&location.hash!=='#'+target)history.pushState(null,'','#'+target);
+ window.scrollTo(0,0);reload()
+}
 function setOptions(select,values,preferred){select.replaceChildren(...values.map(value=>{const option=document.createElement('option');option.value=value;option.textContent=value;return option}));select.value=values.includes(preferred)?preferred:(values[0]||'')}
-function render(value){state=value;const auth=value.auth,server=value.server,c=value.config,profile=auth.profile||{};const labels={running:'API 运行中',stopped:'API 已停止',key_mismatch:'API Key 不匹配',port_in_use:'端口被占用'};const statusLabel=labels[server.status]||'API 状态未知',authActive=auth.logged_in&&!auth.expired,displayName=profile.display_name||'ChatGPT';$('authDisplayName').textContent=displayName;$('authText').textContent=auth.logged_in?(auth.expired?'已过期':'已登录'):'未登录';$('authProfileBtn').disabled=!auth.logged_in;$('authProfileBtn').setAttribute('aria-label',auth.logged_in?`${displayName}，查看账号详情`:'未登录 ChatGPT');$('profileDisplayName').textContent=displayName;$('profileEmail').textContent=profile.email||'未提供';$('profilePlan').textContent=profile.plan_type||'未提供';$('profileAccountId').textContent=profile.account_id||'未提供';if(!auth.logged_in)setAuthProfileOpen(false);$('authToggleBtn').textContent=authActive?'退出':auth.expired?'重新登录':'登录';$('serverDot').className=server.running?'dot on':'dot';$('servicePageDot').className=server.running?'dot on':'dot';$('serverLabel').textContent=statusLabel;$('servicePageStatus').textContent=statusLabel;$('serverToggleBtn').textContent=server.running?'停止':'启动';$('serverToggleBtn').className=server.running?'button danger':'button primary';$('serverToggleBtn').disabled=!server.running&&(server.status!=='stopped'||!auth.logged_in);$('applyConfigBtn').textContent=server.running?'应用并重启':'应用配置';if(!formInitialized){$('model').value=c.model;$('port').value=c.port;$('maxConcurrency').value=c.max_concurrency||10;setEffortOptions('model','effort',c.reasoning_effort);$('testModel').value=c.model;setEffortOptions('testModel','testEffort',c.reasoning_effort);formInitialized=true}renderKeys(value.api_keys||[]);syncEndpoint();syncTestMode()}
-function compactButton(label,action,danger=false){const button=document.createElement('button');button.className=`button compact${danger?' danger':''}`;button.type='button';button.textContent=label;button.onclick=action;return button}
+function render(value){const initial=!state;state=value;const auth=value.auth,server=value.server,c=value.config,profile=auth.profile||{};const labels={running:'API 运行中',stopped:'API 已停止',key_mismatch:'API Key 不匹配',port_in_use:'端口被占用'};const statusLabel=labels[server.status]||'API 状态未知',authActive=auth.logged_in&&!auth.expired,displayName=profile.display_name||'ChatGPT';$('authDisplayName').textContent=displayName;$('authText').textContent=auth.logged_in?(auth.expired?'已过期':'已登录'):'未登录';$('authProfileBtn').disabled=!auth.logged_in;$('authProfileBtn').setAttribute('aria-label',auth.logged_in?`${displayName}，查看账号详情`:'未登录 ChatGPT');$('profileDisplayName').textContent=displayName;$('profileEmail').textContent=profile.email||'未提供';$('profilePlan').textContent=profile.plan_type||'未提供';$('profileAccountId').textContent=profile.account_id||'未提供';if(!auth.logged_in)setAuthProfileOpen(false);$('authToggleBtn').textContent=authActive?'退出':auth.expired?'重新登录':'登录';$('serverDot').className=server.running?'dot on':'dot';$('servicePageDot').className=server.running?'dot on':'dot';$('serverLabel').textContent=statusLabel;$('servicePageStatus').textContent=statusLabel;$('serverToggleBtn').textContent=server.running?'停止':'启动';$('serverToggleBtn').className=server.running?'button danger':'button primary';$('serverToggleBtn').disabled=!server.running&&(server.status!=='stopped'||!auth.logged_in);$('applyConfigBtn').textContent=server.running?'应用并重启':'应用配置';if(!formInitialized){setOptions($('model'),[c.model],c.model);$('port').value=c.port;$('maxConcurrency').value=c.max_concurrency||10;setEffortOptions('model','effort',c.reasoning_effort);setOptions($('testModel'),[c.model],c.model);setEffortOptions('testModel','testEffort',c.reasoning_effort);formInitialized=true}renderKeys(value.api_keys||[]);syncEndpoint();syncTestMode();live();if(initial)reload()}
+function compactButton(label,action,danger=false){
+ const button=document.createElement('button');button.className='key-tool'+(danger?' danger':'');button.type='button';
+ button.title=label;button.setAttribute('aria-label',label);
+ button.innerHTML=icon({'查看':'Eye','权限':'Shield','配额':'SlidersHorizontal','重命名':'Pencil','删除':'Trash2','启用':'Play','禁用':'Pause'}[label]);
+ button.onclick=action;return button
+}
 function formatKeyTime(value){if(!value)return'尚未使用';const date=new Date(value);return Number.isNaN(date.getTime())?value:date.toLocaleString()}
 function keyPermissionSummary(key){if(key.unrestricted)return{title:'全部模型与档位',detail:key.is_system?'系统兼容 Key 固定拥有全部权限':'未限制访问范围'};const entries=Object.entries(key.permissions||{});return{title:`${entries.length} 个模型`,detail:entries.map(([model,efforts])=>`${model}: ${efforts.join(', ')}`).join(' · ')}}
-function renderKeys(keys){const box=$('keyList');box.replaceChildren();if(!keys.length){const empty=document.createElement('div');empty.className='key-empty';empty.textContent='还没有 API Key。';box.append(empty);return}for(const key of keys){const row=document.createElement('div');row.className='key-row';const identity=document.createElement('div');const name=document.createElement('div');name.className='key-name';name.textContent=key.is_system?`${key.name}（默认）`:key.name;const prefix=document.createElement('div');prefix.className='key-prefix';prefix.textContent=key.masked_key;identity.append(name,prefix);const permission=document.createElement('div');permission.className='key-permission';const permissionText=keyPermissionSummary(key),permissionTitle=document.createElement('strong'),permissionDetail=document.createElement('span');permissionTitle.textContent=permissionText.title;permissionDetail.textContent=permissionText.detail;permissionDetail.title=permissionText.detail;permission.append(permissionTitle,permissionDetail);const usage=document.createElement('div');usage.className='key-usage';const requests=document.createElement('strong');requests.textContent=`${key.request_count||0} 次请求`;const last=document.createElement('span');last.textContent=formatKeyTime(key.last_used_at);usage.append(requests,last);const status=document.createElement('div');status.className=`key-status${key.enabled?'':' off'}`;status.textContent=key.enabled?'已启用':'已禁用';const actions=document.createElement('div');actions.className='key-actions';actions.append(compactButton('查看',()=>revealApiKey(key.id)));if(!key.is_system)actions.append(compactButton('权限',()=>editApiKeyPermissions(key)));actions.append(compactButton('重命名',()=>renameApiKey(key)));if(!key.is_system){actions.append(compactButton(key.enabled?'禁用':'启用',()=>setApiKeyEnabled(key.id,!key.enabled)),compactButton('删除',()=>deleteApiKey(key),true))}row.append(identity,permission,usage,status,actions);box.append(row)}}
+function renderKeys(keys){const box=$('keyList');box.replaceChildren();if(!keys.length){const empty=document.createElement('div');empty.className='key-empty';empty.textContent='还没有 API Key。';box.append(empty);return}for(const key of keys){const row=document.createElement('div');row.className='key-row';const identity=document.createElement('div');const name=document.createElement('div');name.className='key-name';name.textContent=key.is_system?`${key.name}（默认）`:key.name;const prefix=document.createElement('div');prefix.className='key-prefix';prefix.textContent=key.masked_key;identity.append(name,prefix);const permission=document.createElement('div');permission.className='key-permission';const permissionText=keyPermissionSummary(key),permissionTitle=document.createElement('strong'),permissionDetail=document.createElement('span');permissionTitle.textContent=permissionText.title;permissionDetail.textContent=permissionText.detail;permissionDetail.title=permissionText.detail;permission.append(permissionTitle,permissionDetail);const usage=document.createElement('div');usage.className='key-usage';const requests=document.createElement('button');requests.className='link-button';requests.title='查看用量';requests.onclick=()=>drill('key_id',key.id,'usage');requests.textContent=`${key.request_count||0} 次请求`;const last=document.createElement('span');last.textContent=formatKeyTime(key.last_used_at);usage.append(requests,last);const warnings=quotaWarnings(key);if(warnings.length){const w=document.createElement('small');w.className='warn';w.textContent=warnings.join(' · ');usage.append(w)}const status=document.createElement('div');status.className=`key-status${key.enabled?'':' off'}`;status.textContent=key.limits.expires_at<=Date.now()/1000?'已过期':key.enabled?'已启用':'已禁用';const actions=document.createElement('div');actions.className='key-actions';actions.append(compactButton('查看',()=>revealApiKey(key.id)));if(!key.is_system)actions.append(compactButton('配额',()=>editLimits(key)),compactButton('权限',()=>editApiKeyPermissions(key)));actions.append(compactButton('重命名',()=>renameApiKey(key)));if(!key.is_system){actions.append(compactButton(key.enabled?'禁用':'启用',()=>setApiKeyEnabled(key.id,!key.enabled)),compactButton('删除',()=>deleteApiKey(key),true))}row.append(identity,permission,usage,status,actions);box.append(row)}}
 async function createApiKey(){const name=$('newKeyName').value.trim();if(!name){notice('请先输入应用名称。','error');$('newKeyName').focus();return}const button=$('createKeyBtn');button.disabled=true;try{const data=await action('创建 API Key','/api/keys/create',{name});$('newKeyName').value='';showKeyDialog(data.key.name,data.secret);await refresh(true)}finally{button.disabled=false}}
 async function revealApiKey(id){const data=await action('读取 API Key','/api/keys/reveal',{id});showKeyDialog(data.key.name,data.secret)}
 async function renameApiKey(key){const name=window.prompt('输入新的应用名称：',key.name);if(name===null||!name.trim())return;await action('重命名 API Key','/api/keys/rename',{id:key.id,name:name.trim()});await refresh(true)}
@@ -1295,9 +1361,9 @@ function closeKeyDialog(){clearTimeout(keyHideTimer);$('revealedKey').value='';i
 function copyRevealedKey(){copyValue($('revealedKey').value,'API Key')}
 function setEffortOptions(modelId,effortId,preferred){const model=subscriptionModels.find(item=>item.slug===$(modelId).value);const efforts=model?.supported_reasoning_efforts?.length?model.supported_reasoning_efforts:(state?.reasoning_efforts||['low','medium','high']);const fallback=model?.default_reasoning_effort||efforts[0];setOptions($(effortId),efforts,efforts.includes(preferred)?preferred:fallback)}
 function renderModels(servicePreferred,testPreferred){const values=subscriptionModels.map(item=>item.slug);if(!values.length)return;const serviceModel=values.includes(servicePreferred)?servicePreferred:values[0],testModel=values.includes(testPreferred)?testPreferred:serviceModel;setOptions($('model'),values,serviceModel);setEffortOptions('model','effort',$('effort').value);setOptions($('testModel'),values,testModel);setEffortOptions('testModel','testEffort',$('testEffort').value)}
-function syncEndpoint(){if(!state)return;const port=Number($('port').value)||state.config.port,base=`http://127.0.0.1:${port}/v1`;$('baseEndpoint').textContent=base;$('chatEndpoint').textContent=`${base}/chat/completions`;$('responsesEndpoint').textContent=`${base}/responses`}
-function syncTestMode(){const mode=selected('testMode'),local=mode==='local_api',imageMode=$('imageGeneration').checked;if(local&&imageMode)document.querySelector('input[name="apiFormat"][value="responses"]').checked=true;$('apiFormat').classList.toggle('dim',!local);$('apiFormat').querySelectorAll('input').forEach(input=>input.disabled=!local||testRunning||(imageMode&&input.value==='chat'));$('imageGenerationOptions').classList.toggle('hidden',!imageMode);const responses=local&&selected('apiFormat')==='responses',format=responses?'Responses':'Chat Completions';$('runContext').innerHTML=local?`<strong>本地 API · ${format}</strong><br>通过 Bearer Key 请求真实的 127.0.0.1 服务`:'<strong>订阅直连</strong><br>绕过本地 API，直接验证 OAuth 与模型后端';$('runBtn').textContent=testRunning?'请求中...':'运行请求';$('runBtn').disabled=testRunning||!state?.auth.logged_in||(local&&!state?.server.running);$('streamMode').disabled=testRunning;$('imageGeneration').disabled=testRunning;$('imageQuality').disabled=testRunning;$('imageSize').disabled=testRunning;$('maxOutputTokens').disabled=testRunning||!responses;syncEndpoint()}
-async function refresh(silent=false){try{const value=await request('/api/state');render(value);if(value.auth.logged_in&&!modelsAttempted)await loadModels(true);if(!silent)notice('本地状态已就绪。','success')}catch(e){if(!silent)notice(e.message,'error')}}
+function syncEndpoint(){if(!state)return;const port=Number($('port').value)||state.config.port,base=`http://127.0.0.1:${port}/v1`;$('baseEndpoint').textContent=base;$('chatEndpoint').textContent=`${base}/chat/completions`;$('responsesEndpoint').textContent=`${base}/responses`;$('imagesEndpoint').textContent=`${base}/images/generations`}
+function syncTestMode(){const mode=selected('testMode'),local=mode==='local_api',imageMode=$('imageGeneration').checked;$('testKeyGroup').hidden=!local;$('testKey').placeholder=state?.server.runtime?.node&&state.server.runtime.node!=='local'?'需要中心应用 Key':'默认使用本机 Key';if(local&&imageMode)document.querySelector('input[name="apiFormat"][value="responses"]').checked=true;$('apiFormat').classList.toggle('dim',!local);$('apiFormat').querySelectorAll('input').forEach(input=>input.disabled=!local||testRunning||(imageMode&&input.value==='chat'));$('imageGenerationOptions').classList.toggle('hidden',!imageMode);const responses=local&&selected('apiFormat')==='responses',format=responses?'Responses':'Chat Completions';$('runContext').innerHTML=local?`<strong>本地 API · ${format}</strong><br>通过 Bearer Key 请求真实的 127.0.0.1 服务`:'<strong>订阅直连</strong><br>绕过本地 API，直接验证 OAuth 与模型后端';$('runBtn').textContent=testRunning?'请求中...':'运行请求';$('runBtn').disabled=testRunning||!state?.auth.logged_in||(local&&!state?.server.running);$('streamMode').disabled=testRunning;$('imageGeneration').disabled=testRunning;$('imageQuality').disabled=testRunning;$('imageSize').disabled=testRunning;$('maxOutputTokens').disabled=testRunning||!responses;syncEndpoint()}
+async function refresh(silent=false){try{const value=await request('/api/state');render(value);if(value.auth.logged_in&&!modelsAttempted)await loadModels(true);if(!silent)$('notice').classList.add('hidden')}catch(e){if(!silent)notice(e.message,'error')}}
 async function action(label,path,body={}){notice(`${label}...`);try{const data=await request(path,{method:'POST',body:JSON.stringify(body)});if(data.auth)render(data);notice(`${label}完成。`,'success');return data}catch(e){notice(e.message,'error');throw e}}
 async function login(){await action('等待浏览器授权','/api/login');modelsAttempted=false;await loadModels()}
 async function logout(){await action('退出登录','/api/logout');subscriptionModels=[];modelsAttempted=false}
@@ -1308,7 +1374,7 @@ async function toggleAuth(){if(state?.auth.logged_in&&!state.auth.expired)await 
 function setAuthProfileOpen(open){$('authProfileWrap').classList.toggle('open',open);$('authProfileBtn').setAttribute('aria-expanded',String(open))}
 function toggleAuthProfile(event){event.stopPropagation();if(!$('authProfileBtn').disabled)setAuthProfileOpen(!$('authProfileWrap').classList.contains('open'))}
 async function applyConfig(){const button=$('applyConfigBtn');button.disabled=true;try{await action(state?.server.running?'应用配置并重启 API':'保存 API 配置','/api/server/configure',config())}finally{button.disabled=false}}
-async function loadModels(silent=false){if(loadingModels)return;loadingModels=true;modelsAttempted=true;if(!silent)notice('正在查询订阅模型...');try{const servicePreferred=$('model').value||state.config.model,testPreferred=$('testModel').value||state.config.model;subscriptionModels=await request('/api/models');renderModels(servicePreferred,testPreferred);if(!silent)notice(`已加载 ${subscriptionModels.length} 个订阅模型。`,'success')}catch(e){if(!silent)notice(e.message,'error')}finally{loadingModels=false}}
+async function loadModels(silent=false){if(loadingModels)return;loadingModels=true;modelsAttempted=true;if(!silent)notice('正在查询订阅模型...');try{const servicePreferred=$('model').value||state.config.model,testPreferred=$('testModel').value||state.config.model;subscriptionModels=await request('/api/models');renderModels(servicePreferred,testPreferred);if(currentPage==="models"&&report?.summary)renderReport();if(!silent)notice(`已加载 ${subscriptionModels.length} 个订阅模型。`,'success')}catch(e){if(!silent)notice(e.message,'error')}finally{loadingModels=false}}
 function readFile(file){return new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=()=>reject(new Error(`无法读取 ${file.name}`));reader.readAsDataURL(file)})}
 async function addImages(files){const candidates=[...files].filter(file=>file.type.startsWith('image/'));for(const file of candidates){if(images.length>=4){notice('最多只能添加 4 张图片。','error');break}if(file.size>6*1024*1024){notice(`${file.name} 超过 6 MB。`,'error');continue}const data_url=await readFile(file);images.push({name:file.name,type:file.type,size:file.size,data_url})}renderImages();$('imageInput').value=''}
 function renderImages(){$('imageList').replaceChildren(...images.map((item,index)=>{const card=document.createElement('div');card.className='image-item';const img=document.createElement('img');img.src=item.data_url;img.alt=item.name;const info=document.createElement('div');info.className='image-info';info.textContent=`${item.name} · ${(item.size/1024).toFixed(0)} KB`;const remove=document.createElement('button');remove.className='image-remove';remove.type='button';remove.textContent='×';remove.title='移除图片';remove.onclick=()=>{images.splice(index,1);renderImages()};card.append(img,info,remove);return card}))}
@@ -1319,7 +1385,7 @@ function updateTestMetrics(result){$('metricStatus').textContent=result?.streami
 function appendTextItem(result,text){if(!text)return;const items=result.render_items||(result.render_items=[]),last=items[items.length-1];if(last?.type==='text')last.text+=text;else items.push({type:'text',text})}
 function upsertImageItem(result,image){const images=result.generated_images||(result.generated_images=[]),existing=images.find(item=>item.id===image.id);if(existing)Object.assign(existing,image);else images.push({...image});const items=result.render_items||(result.render_items=[]),rendered=items.find(item=>item.type==='image'&&item.id===image.id);if(rendered)Object.assign(rendered,image);else items.push({type:'image',...image})}
 function consumeStreamEvent(message){if(message.type==='error')throw new Error(message.error||'流式请求失败。');if(message.type==='start'){lastTest={...message.result,streaming:true};rateSamples=[];updateTestMetrics(lastTest);showResult('output');return}if(!lastTest)return;if(message.event)lastTest.response.events.push(message.event);if(message.delta){lastTest.text+=message.delta;appendTextItem(lastTest,message.delta);if(lastTest.first_token_ms==null)lastTest.first_token_ms=message.elapsed_ms;const rate=liveRate(message.delta,message.elapsed_ms);if(rate!=null)lastTest.live_rate=rate}for(const image of message.images||[])upsertImageItem(lastTest,image);if(message.usage){lastTest.usage=message.usage;lastTest.response.usage=message.usage}updateTestMetrics(lastTest);if(resultView==='output')showResult('output');if(message.type==='complete'){const renderItems=lastTest.render_items,generatedImages=lastTest.generated_images;lastTest={...message.result,render_items:renderItems?.length?renderItems:message.result.render_items,generated_images:generatedImages?.length?generatedImages:message.result.generated_images};updateTestMetrics(lastTest);showResult(resultView)}}
-async function runTest(){const mode=selected('testMode'),apiFormat=selected('apiFormat');if(mode==='local_api'&&!state?.server.running){notice('请先启动本地 API 服务。','error');return}testRunning=true;syncTestMode();lastTest=null;rateSamples=[];$('testResult').textContent='正在建立连接...';$('testResult').className='result-view output';$('metricStatus').textContent='连接中';$('metricFirstToken').textContent='-';$('metricDuration').textContent='-';$('metricRate').textContent='-';$('metricUsage').textContent='-';$('metricGeneratedImages').textContent='0';const payload={mode,api_format:apiFormat,text:$('testText').value,instructions:$('instructions').value,model:$('testModel').value,reasoning_effort:$('testEffort').value,max_output_tokens:mode==='local_api'&&apiFormat==='responses'&&$('maxOutputTokens').value?Number($('maxOutputTokens').value):null,images,image_generation:$('imageGeneration').checked,image_quality:$('imageQuality').value,image_size:$('imageSize').value};try{if($('streamMode').checked)await streamRequest('/api/test/stream',payload,consumeStreamEvent);else{lastTest=await request('/api/test',{method:'POST',body:JSON.stringify(payload)});updateTestMetrics(lastTest);showResult('output')}notice(mode==='local_api'?'本地 API 链路测试成功。':'订阅直连测试成功。','success')}catch(e){lastTest={error:e.message};$('metricStatus').textContent='失败';$('metricDuration').textContent='-';$('metricRate').textContent='-';notice(e.message,'error');showResult('output')}finally{testRunning=false;syncTestMode()}}
+async function runTest(){const mode=selected('testMode'),apiFormat=selected('apiFormat');if(mode==='local_api'&&!state?.server.running){notice('请先启动本地 API 服务。','error');return}testRunning=true;syncTestMode();lastTest=null;rateSamples=[];$('testResult').textContent='正在建立连接...';$('testResult').className='result-view output';$('metricStatus').textContent='连接中';$('metricFirstToken').textContent='-';$('metricDuration').textContent='-';$('metricRate').textContent='-';$('metricUsage').textContent='-';$('metricGeneratedImages').textContent='0';const payload={mode,test_key:mode==="local_api"?$("testKey").value:"",api_format:apiFormat,text:$('testText').value,instructions:$('instructions').value,model:$('testModel').value,reasoning_effort:$('testEffort').value,max_output_tokens:mode==='local_api'&&apiFormat==='responses'&&$('maxOutputTokens').value?Number($('maxOutputTokens').value):null,images,image_generation:$('imageGeneration').checked,image_quality:$('imageQuality').value,image_size:$('imageSize').value};$("testKey").value="";try{if($('streamMode').checked)await streamRequest('/api/test/stream',payload,consumeStreamEvent);else{lastTest=await request('/api/test',{method:'POST',body:JSON.stringify(payload)});updateTestMetrics(lastTest);showResult('output')}notice(mode==='local_api'?'本地 API 链路测试成功。':'订阅直连测试成功。','success')}catch(e){lastTest={error:e.message};$('metricStatus').textContent='失败';$('metricDuration').textContent='-';$('metricRate').textContent='-';notice(e.message,'error');showResult('output')}finally{testRunning=false;syncTestMode()}}
 function renderOutput(box,result){box.replaceChildren();let items=result.render_items||[];if(!items.length){if(result.text)items=[{type:'text',text:result.text}];else if(result.streaming){box.textContent='等待模型返回...';return}else{box.textContent='模型没有返回可展示内容，可在“原始响应”中查看结构化输出。';return}}for(const [index,item] of items.entries()){if(item.type==='text'){const text=document.createElement('div');text.className='output-text';text.textContent=item.text;box.append(text)}else if(item.type==='image'&&item.data_url){const figure=document.createElement('figure');figure.className='generated-figure';const image=document.createElement('img');image.src=item.data_url;image.alt=`模型生成图片 ${index+1}`;const caption=document.createElement('figcaption');caption.className='generated-caption';const status=document.createElement('span');status.textContent=item.status==='partial'?'生成中':'生成完成';const download=document.createElement('a');download.href=item.data_url;download.download=`csub-generated-${index+1}.png`;download.textContent='下载图片';caption.append(status,download);figure.append(image,caption);box.append(figure)}}}
 function showResult(view){resultView=view;document.querySelectorAll('.tab').forEach(tab=>tab.classList.toggle('active',tab.dataset.view===view));const box=$('testResult');box.className=`result-view ${view==='output'?'output':''}`;if(!lastTest){box.textContent='运行测试后，结果会显示在这里。';box.classList.add('empty');return}if(lastTest.error){box.textContent=lastTest.error;return}if(view==='output')renderOutput(box,lastTest);else if(view==='response')box.textContent=JSON.stringify(lastTest.response,null,2);else box.textContent=JSON.stringify({mode:lastTest.mode,endpoint:lastTest.endpoint,body:lastTest.request},null,2)}
 async function copyValue(value,label){await navigator.clipboard.writeText(value);notice(`${label}已复制。`,'success')}

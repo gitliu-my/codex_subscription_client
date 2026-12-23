@@ -25,6 +25,7 @@ MACOS_LAUNCH_AGENT_PATH = (
 class ApiServiceStatus:
     state: str
     pid: int | None = None
+    runtime: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -57,7 +58,9 @@ def probe_api(config: dict[str, Any], timeout: float = 0.4) -> ApiServiceStatus:
 
     if status_code == 200 and isinstance(body, dict) and body.get("status") == "running":
         pid = body.get("pid")
-        return ApiServiceStatus("running", pid if isinstance(pid, int) else None)
+        runtime = {name: body[name] for name in ("active", "waiting", "capacity", "node",
+                   "uptime", "dropped", "healthy") if name in body}
+        return ApiServiceStatus("running", pid if isinstance(pid, int) else None, runtime)
 
     error = body.get("error") if isinstance(body, dict) else None
     is_csub = isinstance(error, dict) and error.get("type") == "codex_subscription_error"

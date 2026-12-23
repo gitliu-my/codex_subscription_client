@@ -17,9 +17,9 @@ The remote authentication and model backends are trusted to enforce subscription
 
 - The API and dashboard bind to loopback only.
 - Model endpoints require an enabled application Bearer key. Internal control endpoints accept
-  only the compatibility/control key. `/health` reveals only `{"status":"ok"}`.
-- Restricted application keys expose only their allowed models through `/v1/models`; Responses
-  and Chat Completions requests with a disallowed model or reasoning effort fail with `403`
+  only the compatibility/control key. Health exposes only readiness (200/503).
+- Restricted application keys expose only their allowed models through `/v1/models`. Responses,
+  Chat Completions and Images requests with a disallowed model or reasoning effort fail with `403`
   before an upstream request is created.
 - CORS reflects browser-extension origins and explicitly configured origins; arbitrary web
   origins are rejected.
@@ -43,10 +43,28 @@ Model and reasoning permission allowlists are non-secret metadata in the same SQ
 The default compatibility key remains in the permission-restricted settings file during the
 compatibility migration period.
 
+## Usage and optional coordinator
+
+Only the authenticated management UI exposes reports, key budgets and node maintenance.
+The state response excludes the control key. Inference records contain IDs, bounded model
+and effort labels, route, counters, timings, status and categorized errors, not prompts,
+outputs, authorization headers, image bytes, client IPs or raw upstream error messages.
+Do not put sensitive information into labels. Detailed logs expire after about 90 days
+via incremental cleanup. Lifetime totals survive log expiry. The CLI and explicit key
+reveal operation still display application secrets locally.
+
+The optional coordinator listens on IPv4 loopback only. Its shared token is a separate
+trust boundary: trusted nodes can validate fingerprints, reserve capacity, and report
+usage. Protect local tunnel endpoints, use authenticated encrypted tunnels across hosts,
+and rotate this file on the hub and all workers together on suspected exposure.
+No OAuth tokens or raw application secrets are synchronized. Worker authentication
+does not fall back to a local key on hub failure. Reserved usage may differ from final
+usage. Logs are best effort and not a tamper-proof billing ledger.
+
 ## Out of scope
 
 - A compromised local user account or process running as that user.
 - Users deliberately exposing loopback services through a proxy or tunnel.
 - Changes to unsupported upstream protocols, model availability, or provider policy.
 - Abuse prevention beyond the limits enforced by the subscription backend.
-- Per-key rate limiting and token quotas; these remain future work.
+- Exact per-token cutoff, transactional billing, and coordinator high availability.

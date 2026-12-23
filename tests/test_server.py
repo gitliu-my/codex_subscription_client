@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import threading
 import tempfile
@@ -63,6 +64,126 @@ class _PolicyClient:
         ]
 
 
+class ImageGenerationTests(unittest.TestCase):
+    PNG = (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+        "+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        keys = ApiKeyStore(Path(directory.name) / "keys.db", MemorySecretStore())
+        _, self.key = keys.create("image", {"default-model": ["low"], "other": ["high"]})
+        client = CodexSubscriptionClient(
+            model="default-model", reasoning_effort="low", allow_login=False
+        )
+        self.server = SubscriptionApiServer(
+            ("127.0.0.1", 0), client, api_keys=keys,
+            max_concurrency=1, queue_timeout_seconds=0,
+        )
+        thread = threading.Thread(
+            target=self.server.serve_forever, args=(0.01,), daemon=True
+        )
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        upstream = patch.object(CodexSubscriptionClient, "_stream_authenticated", autospec=True)
+        self.send = upstream.start()
+        self.addCleanup(upstream.stop)
+        self.send.return_value = self.events(self.PNG)
+
+    @staticmethod
+    def events(image):
+        return [
+            {"type": "response.output_item.done", "item": {"type": "reasoning"}},
+            {"type": "response.output_item.done", "item": {
+                "type": "image_generation_call", "result": image,
+                "status": "completed", "revised_prompt": "a blue circle",
+            }},
+            {"type": "response.completed", "response": {}},
+        ]
+
+    def post(self, body, status=200, *, authorized=True):
+        headers = {"Content-Type": "application/json"}
+        if authorized:
+            headers["Authorization"] = f"Bearer {self.key}"
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.server.server_port}/v1/images/generations",
+            data=json.dumps(body).encode(), headers=headers,
+        )
+        try:
+            response = urllib.request.urlopen(request, timeout=3)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            result = json.load(response)
+            self.assertEqual(response.status, status, result)
+            if status != 200:
+                self.assertTrue(result["error"]["message"])
+            return result
+
+    def test_siri_relay_shape_and_forced_tool(self) -> None:
+        body = self.post({"model": "default-model", "prompt": "画一个蓝色的圆"})
+        self.assertIsInstance(body["created"], int)
+        self.assertEqual(body["data"], [
+            {"b64_json": self.PNG, "revised_prompt": "a blue circle"}
+        ])
+        payload = self.send.call_args.args[1]
+        self.assertEqual(payload["model"], "default-model")
+        self.assertEqual(payload["input"][0]["content"][0]["text"], "画一个蓝色的圆")
+        self.assertEqual(payload["tool_choice"], {"type": "image_generation"})
+        self.assertFalse(payload["parallel_tool_calls"])
+        self.assertFalse(payload["store"])
+        self.assertEqual(payload["tools"], [{"type": "image_generation", "output_format": "png"}])
+
+    def test_options_and_model_override(self) -> None:
+        for fmt, header in [("jpeg", b"\xff\xd8\xff"), ("webp", b"RIFF1234WEBP")]:
+            with self.subTest(fmt=fmt):
+                image = base64.b64encode(header + b"test").decode()
+                self.send.return_value = self.events(image)
+                opts = dict(size="1536x1024", quality="low", output_format=fmt,
+                            output_compression=80, background="opaque")
+                result = self.post(dict(prompt="a", model="other", reasoning_effort="high",
+                                        response_format="b64_json", n=1, stream=False, **opts))
+                self.assertEqual(result["data"][0]["b64_json"], image)
+                payload = self.send.call_args.args[1]
+                self.assertEqual(payload["tools"], [{"type": "image_generation", **opts}])
+                self.assertEqual(payload["model"], "other")
+                self.assertEqual(payload["reasoning"]["effort"], "high")
+
+    def test_auth_policy_and_capacity_precede_upstream(self) -> None:
+        self.post({"prompt": "test"}, 401, authorized=False)
+        self.post({"prompt": "test", "model": "denied"}, 403)
+        self.post({"prompt": "test", "reasoning_effort": "high"}, 403)
+        with self.server.request_slots:
+            self.post({"prompt": "test"}, 429)
+        self.send.assert_not_called()
+
+    def test_invalid_parameters_do_not_invoke_model(self) -> None:
+        for options in (
+            {"prompt": " "}, {"prompt": []}, {"model": 42}, {"stream": True},
+            {"response_format": "url"}, {"n": 2}, {"n": True}, {"size": "64x64"},
+            {"quality": "hd"}, {"output_format": "gif"}, {"output_compression": 10},
+            {"output_format": "jpeg", "background": "transparent"},
+            {"output_format": "webp", "output_compression": 101}, {"tools": []},
+        ):
+            with self.subTest(options=options):
+                self.post({"prompt": "test", **options}, 400)
+        self.post({}, 400)
+        self.send.assert_not_called()
+
+    def test_missing_or_invalid_image_is_a_gateway_error(self) -> None:
+        for image in (None, "", "bad base64", "YWJj"):
+            self.send.return_value = self.events(image)
+            self.post({"prompt": "test"}, 502)
+        self.send.return_value = [{"type": "response.completed", "response": {}}]
+        self.post({"prompt": "test"}, 502)
+        self.send.return_value = self.events(self.PNG)
+        self.assertEqual(self.post({"prompt": "test"})["data"][0]["b64_json"], self.PNG)
+
+
 class ServerTests(unittest.TestCase):
     def test_application_keys_are_independent_from_control_key(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -103,7 +224,8 @@ class ServerTests(unittest.TestCase):
                     urllib.request.urlopen(request)
                 self.assertEqual(context.exception.code, 401)
                 context.exception.close()
-                self.assertEqual(keys.get(app_record.id).request_count, 1)
+                # Catalog/control traffic is not inference usage.
+                self.assertEqual(keys.get(app_record.id).request_count, 0)
             finally:
                 server.shutdown()
                 server.server_close()

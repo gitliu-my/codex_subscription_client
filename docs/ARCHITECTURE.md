@@ -16,6 +16,18 @@ CLI / browser dashboard / Python caller
 
 ## Modules
 
+- `metrics.py`: per-inference observation of raw upstream events before Chat/image conversion.
+- `meter.py`: read-only authentication connection, bounded batch writer, SQLite reservations
+  and idempotent settlement by request ID. Unlimited calls queue a single metadata record.
+  Token-limited calls reserve against all active periods under BEGIN IMMEDIATE. Live workers
+  renew in-flight leases; after 15 minutes without renewal the sweeper releases abandoned
+  concurrency and retains reserved tokens as estimates.
+- `reports.py`: dashboard-only snapshot queries, hourly/daily series and versioned full-day
+  cache. Histograms are merged across intervals for P95, never averaged.
+- `cluster.py`: optional authenticated loopback coordinator, remote worker adapter,
+  node heartbeat and drain. External routing stays with the existing HTTP health checker.
+- `platform_ui.py`: inlined, offline management views and Lucide icons with license notices.
+
 - `auth.py`: PKCE login, callback listener, headless manual callback handling, token
   persistence, single-flight refresh, and status.
 - `api_keys.py`: application-key metadata in SQLite, recoverable secrets in macOS Keychain or

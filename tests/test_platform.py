@@ -1,0 +1,388 @@
+from __future__ import annotations
+
+import http.client
+import json
+import tempfile
+import threading
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from unittest.mock import patch
+
+from codex_subscription.api_keys import ApiKeyStore, MemorySecretStore
+from codex_subscription.client import CodexBackendError, CodexSubscriptionClient
+from codex_subscription.cluster import HubServer, RemoteMeter
+from codex_subscription.meter import Meter, balances, periods
+from codex_subscription.metrics import Observation, ROUTES
+from codex_subscription.reports import Reports
+from codex_subscription.server import SubscriptionApiHandler, SubscriptionApiServer
+from codex_subscription.ui import DashboardController, DashboardServer
+
+
+def events(client, payload):
+    yield {"type": "response.created", "response": {"id": "ignored"}}
+    yield {"type": "response.output_text.delta", "delta": "private-response"}
+    yield {
+        "type": "response.completed",
+        "response": {
+            "model": "resolved",
+            "usage": {
+                "input_tokens": 11, "output_tokens": 5, "total_tokens": 16,
+                "input_tokens_details": {"cached_tokens": 8},
+                "output_tokens_details": {"reasoning_tokens": 3},
+            },
+        },
+    }
+
+
+def eventually(check):
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        if check():
+            return
+        time.sleep(.02)
+    raise AssertionError("Condition was not met before the deadline")
+
+
+class PlatformTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.keys = ApiKeyStore(self.root / "test.db", MemorySecretStore())
+        self.key, self.secret = self.keys.create("test")
+        self.report = Reports(self.keys)
+        mock = patch.object(CodexSubscriptionClient, "_stream_authenticated", events)
+        mock.start()
+        self.addCleanup(mock.stop)
+
+    def start(self, server):
+        thread = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def api(self, meter=None):
+        client = CodexSubscriptionClient(allow_login=False, model="demo", reasoning_effort="low")
+        return self.start(SubscriptionApiServer(
+            ("127.0.0.1", 0), client, api_keys=self.keys, max_concurrency=2,
+            queue_timeout_seconds=.01, meter=meter,
+        ))
+
+    def post(self, api, body=None, path=ROUTES[0], key=None):
+        data = {"input": "private-prompt"} if body is None else body
+        conn = http.client.HTTPConnection("127.0.0.1", api.server_port, timeout=3)
+        try:
+            conn.request("POST", path, json.dumps(data), {"Authorization": "Bearer " + (key or self.secret)})
+            response = conn.getresponse()
+            return response.status, response.read(), response.getheader("X-Request-ID")
+        finally:
+            conn.close()
+
+    def rows(self, count):
+        eventually(lambda: self.report.query({})["summary"]["requests"] >= count)
+        return self.report.query({"logs": True})["logs"]
+
+    def test_reports_count_inference_only_and_keep_content_private(self):
+        api = self.api()
+        for stream in (True, False):
+            for route in ROUTES[:2]:
+                data = ({"input": "private-prompt"} if route == ROUTES[0]
+                        else {"messages": [{"role": "user", "content": "private-prompt"}]})
+                code, response, rid = self.post(api, dict(data, stream=stream), route)
+                self.assertEqual(code, 200)
+                self.assertTrue(rid)
+                if stream and route == ROUTES[1]:
+                    self.assertNotIn(b"usage", response)
+        rows = self.rows(4)
+        self.assertEqual(len(rows), 4)
+        for row in rows:
+            self.assertEqual(row["actual"], "resolved")
+            self.assertEqual(row["total"], 16)
+            self.assertIsNotNone(row["first_ms"])
+            self.assertEqual(row["outcome"], "success")
+        report = self.report.query({})
+        self.assertEqual(report["summary"]["tokens"], 64)
+        self.assertEqual(report["summary"]["cached"], 32)
+        self.assertEqual(report["summary"]["reasoning"], 12)
+        self.assertEqual(report["by_key"][0]["success"], 4)
+        self.assertEqual(report["by_model"][0]["name"], "demo")
+        self.assertEqual(sum(r["tokens"] for r in report["series"]), 64)
+        for path in self.root.glob("test.db*"):
+            data = path.read_bytes()
+            for private in (b"private-prompt", b"private-response", self.secret.encode()):
+                self.assertNotIn(private, data)
+
+    def test_images_and_missing_usage(self):
+        api = self.api()
+        def images(client, payload):
+            item = {"type": "image_generation_call", "result": "iVBORw0KGgo="}
+            yield {"type": "response.output_item.done", "item": item}
+            yield {"type": "response.completed", "response": {"output": [item]}}
+        with patch.object(CodexSubscriptionClient, "_stream_authenticated", images):
+            self.assertEqual(self.post(api, {"prompt": "private"}, ROUTES[2])[0], 200)
+            data = {"input": [{"role": "user", "content": [
+                {"type": "input_image", "image_url": "private"}]}]}
+            self.assertEqual(self.post(api, data)[0], 200)
+        self.rows(2)
+        summary = self.report.query({})["summary"]
+        self.assertEqual(summary["missing"], 2)
+        self.assertEqual(summary["images_out"], 2)
+        self.assertEqual(summary["images_in"], 1)
+
+    def test_rejections_do_not_count_as_model_success_or_consume_tokens(self):
+        api = self.api()
+        self.assertEqual(self.post(api, key="invalid")[0], 401)
+        self.assertEqual(self.post(api, {"unsupported": 1})[0], 400)
+        with api.request_slots, api.request_slots:
+            self.assertEqual(self.post(api)[0], 429)
+        self.keys.set_permissions(self.key.id, {"other": ["low"]})
+        self.assertEqual(self.post(api)[0], 403)
+        self.rows(4)
+        s = self.report.query({})["summary"]
+        self.assertEqual((s["success"], s["attempts"], s["tokens"], s["limited"]), (0, 0, 0, 1))
+        self.assertEqual(self.report.query({"key_id": self.key.id})["summary"]["requests"], 3)
+        self.assertEqual(api.snapshot()["active"], 0)
+
+    def test_upstream_timeout_http_error_and_broken_stream(self):
+        api = self.api()
+        def failure(client, payload):
+            raise CodexBackendError("HTTP 503: private backend message")
+        def broken(client, payload):
+            yield {"type": "response.created"}
+            raise CodexBackendError("timed out")
+        def truncated(client, payload):
+            yield {"type": "response.created"}
+        for fake, status in ((failure, 502), (broken, 200), (truncated, 200)):
+            with patch.object(CodexSubscriptionClient, "_stream_authenticated", fake):
+                self.assertEqual(self.post(api, {"input": "ok", "stream": True})[0], status)
+        rows = self.rows(3)
+        self.assertEqual({r["outcome"] for r in rows}, {"timeout", "incomplete", "upstream"})
+        self.assertNotIn("private backend message", str(rows))
+        self.assertIn("backend_503", str(rows))
+
+    def test_disconnect_and_no_usage_reservation(self):
+        self.keys.set_limits(self.key.id, {"daily": 50, "reserve": 12})
+        api = self.api()
+        with patch.object(SubscriptionApiHandler, "_write_sse_event", side_effect=BrokenPipeError):
+            self.post(api, {"input": "ok", "stream": True})
+        self.assertEqual(self.rows(1)[0]["outcome"], "cancelled")
+        usage = self.report.limits()[self.key.id]
+        self.assertEqual(usage["concurrency"], 0)
+        self.assertEqual((usage["daily"], usage["estimated"]), (12, 12))
+
+    def test_limits_live_policy_and_clear(self):
+        api = self.api()
+        for name in ("daily", "monthly", "total", "tpm", "rpm"):
+            with self.subTest(name=name):
+                rec, secret = self.keys.create("app-" + name)
+                self.keys.set_limits(rec.id, {name: 1})
+                self.assertEqual(self.post(api, key=secret)[0], 200)
+                self.assertEqual(self.post(api, key=secret)[0], 429)
+                eventually(lambda: self.report.limits()[rec.id]["total"] == 16)
+                self.keys.set_limits(rec.id, {})
+                self.assertEqual(self.post(api, key=secret)[0], 200)
+        self.keys.set_limits(self.key.id, {"expires_at": int(time.time())-1})
+        self.assertEqual(self.post(api)[0], 403)
+        self.assertIsNone(self.keys.authenticate(self.secret))
+        self.keys.set_limits(self.key.id, {})
+        self.keys.set_enabled(self.key.id, False)
+        self.assertEqual(self.post(api)[0], 401)
+
+    def test_invalid_limits_and_legacy(self):
+        for value in (None, {"rpm": 0}, {"total": True}, {"tpm": 1.1},
+                      {"concurrency": -1}, {"unknown": 1}, {"expires_at": 10**14}):
+            with self.assertRaises(ValueError):
+                self.keys.set_limits(self.key.id, value)
+        legacy = self.keys.ensure_legacy_key("test-compatibility-key-123456789")
+        with self.assertRaises(ValueError):
+            self.keys.set_limits(legacy.id, {"rpm": 2})
+
+    def test_atomic_reservations_idempotent_settlement_and_reopen(self):
+        key = self.keys.set_limits(self.key.id, {"total": 32, "reserve": 16})
+        meter = Meter(self.keys)
+        self.addCleanup(meter.close)
+        obs = [Observation(key.id, ROUTES[0]) for _ in range(12)]
+        with ThreadPoolExecutor(12) as executor:
+            reasons = list(executor.map(lambda item: meter.admit(key, item), obs))
+        self.assertEqual(reasons.count(""), 2)
+        for t in obs:
+            if t.admitted:
+                t.total = 17
+                meter.finish(t)
+                meter.finish(t)
+        self.assertEqual(self.report.limits()[key.id]["total"], 34)
+        self.assertEqual(len(self.rows(2)), 2)
+        another = Meter(self.keys)
+        self.addCleanup(another.close)
+        self.assertEqual(another.admit(key, Observation(key.id, ROUTES[0])), "total")
+
+    def test_quota_periods_and_pruning(self):
+        now = 1704067199
+        self.assertNotEqual(periods(now)["monthly"], periods(now+1)["monthly"])
+        self.assertNotEqual(periods(now)["rpm"], periods(now+1)["rpm"])
+        with self.keys._connection() as db:
+            obs = Observation(self.key.id, ROUTES[0], at=now, total=42)
+            Meter._save(db, obs.finish(), True, False, True)
+            rollover = balances(db, self.key.id, now+1)
+            for quota in ("daily", "monthly", "tpm", "rpm"):
+                self.assertEqual(rollover[quota], 0)
+            Meter._prune(db, now + 91*86400)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM requests").fetchone()[0], 0)
+            self.assertEqual(balances(db, self.key.id, now+91*86400)["total"], 42)
+
+    def test_report_pagination_price_and_invalid_filter(self):
+        api = self.api()
+        for _ in range(29):
+            self.post(api)
+        self.rows(29)
+        self.assertTrue(self.report.query({"logs": True})["more"])
+        self.assertEqual(len(self.report.query({"logs": True, "page": 1})["logs"]), 4)
+        for invalid in ({"start": 0}, {"page": -1}, {"model": "invalid filter"}):
+            with self.assertRaises(ValueError):
+                self.report.query(invalid)
+        self.report.price({"model": "demo", "input": 1, "output": 3, "cached": .25})
+        self.assertEqual(self.report.query({})["prices"]["demo"]["output"], 3)
+        self.report.price({"model": "demo", "remove": True})
+        self.assertFalse(self.report.query({})["prices"])
+
+    def test_daily_cache_late_events_and_weighted_p95(self):
+        today = int(time.time() // 86400) * 86400
+        args = {"start": today-3*86400, "end": today}
+        with self.keys._connection() as db:
+            for i in range(20):
+                obs = Observation(self.key.id, ROUTES[0], at=today-90000,
+                                  first_ms=20, model="example", total=5)
+                Meter._save(db, obs.finish(), True, False, True)
+        self.assertEqual(self.report.query(args)["summary"]["tokens"], 100)
+        with self.keys._connection() as db:
+            obs = Observation(self.key.id, ROUTES[0], at=today-50, first_ms=900, total=50)
+            Meter._save(db, obs.finish(), True, False, True)
+        data = self.report.query(args)
+        self.assertEqual(data["summary"]["p95"], 20)
+        self.assertEqual(data["summary"]["tokens"], 150)
+        self.assertEqual(self.report.query(dict(args, model="example"))["summary"]["tokens"], 100)
+
+    def test_custom_debug_key_never_in_request_or_report(self):
+        api = self.api()
+        ctrl = DashboardController(self.root / "settings.json", self.keys)
+        ctrl.config.update(port=api.server_port, api_key=api.api_key)
+        for stream in (True, False):
+            params = dict(mode="local_api", api_format="responses", text="hello",
+                          model="demo", reasoning_effort="low", test_key=self.secret)
+            data = list(ctrl.test_stream(params)) if stream else ctrl.test(params)
+            self.assertNotIn(self.secret, str(data))
+        rows = self.rows(2)
+        self.assertNotIn(self.secret, str(rows))
+        self.assertEqual({r["key_id"] for r in rows}, {self.key.id})
+
+    def test_saturated_meter_never_blocks_unlimited_calls(self):
+        api = self.api()
+        import queue
+        with patch.object(api.meter.events, "put_nowait", side_effect=queue.Full):
+            self.assertEqual(self.post(api)[0], 200)
+            eventually(lambda: api.snapshot()["dropped"] == 1)
+        self.assertEqual(self.report.query({})["summary"]["requests"], 0)
+
+    def test_missing_usage_and_http_errors_have_different_quota_effects(self):
+        self.keys.set_limits(self.key.id, {"monthly": 1200})
+        api = self.api()
+        def fail(client, payload):
+            raise CodexBackendError("HTTP 503: unavailable")
+        with patch.object(CodexSubscriptionClient, "_stream_authenticated", fail):
+            self.assertEqual(self.post(api)[0], 502)
+        self.rows(1)
+        self.assertEqual(self.report.limits()[self.key.id]["monthly"], 0)
+
+    def test_dashboard_session_required_and_no_control_secret(self):
+        ctrl = DashboardController(self.root / "settings.json", self.keys)
+        dash = self.start(DashboardServer(("127.0.0.1", 0), ctrl))
+        with patch("codex_subscription.ui.probe_api") as probe:
+            probe.return_value.runtime = {}
+            self.assertNotIn("api_key", ctrl.state()["config"])
+        for path in ("reports", "keys/limits", "nodes", "prices", "verify"):
+            conn = http.client.HTTPConnection("127.0.0.1", dash.server_port)
+            try:
+                conn.request("POST", "/api/" + path, "{}")
+                self.assertEqual(conn.getresponse().status, 401)
+            finally:
+                conn.close()
+
+    def cluster(self):
+        token = "test-hub-" + "a" * 32
+        hub = self.start(HubServer(0, self.keys, token))
+        nodes = [self.api(RemoteMeter(hub.server_port, name, token)) for name in ("main", "backup")]
+        eventually(lambda: all(n.meter.healthy() for n in nodes))
+        return hub, *nodes
+
+    def test_shared_allowance_primary_to_backup_and_hub_outage(self):
+        hub, a, b = self.cluster()
+        self.keys.set_limits(self.key.id, {"total": 32, "reserve": 16})
+        self.assertEqual(self.post(a)[0], 200)
+        self.assertEqual(self.post(b)[0], 200)
+        self.rows(2)
+        self.assertEqual(self.post(b)[0], 429)
+        self.rows(3)
+        data = self.report.query({})
+        self.assertEqual(data["summary"]["tokens"], 32)
+        self.assertEqual({r["name"] for r in data["by_node"]}, {"main", "backup"})
+        self.assertEqual(len(data["nodes"]), 2)
+        wrong = RemoteMeter(hub.server_port, "bad", "x"*32)
+        with self.assertRaises(OSError):
+            wrong.lookup("not-a-key")
+        hub.shutdown()
+        hub.server_close()
+        self.assertEqual(self.post(b)[0], 503)
+
+    def test_concurrent_nodes_and_drain(self):
+        hub, a, b = self.cluster()
+        self.keys.set_limits(self.key.id, {"concurrency": 1})
+        started, release = threading.Event(), threading.Event()
+        def blocking(client, payload):
+            started.set()
+            release.wait(3)
+            yield from events(client, payload)
+        with patch.object(CodexSubscriptionClient, "_stream_authenticated", blocking):
+            with ThreadPoolExecutor(1) as pool:
+                call = pool.submit(self.post, a)
+                self.assertTrue(started.wait(2))
+                try:
+                    self.assertEqual(self.post(b)[0], 429)
+                    self.assertEqual(a.snapshot()["active"], 1)
+                finally:
+                    release.set()
+                self.assertEqual(call.result()[0], 200)
+        self.rows(2)
+        self.report.drain({"name": "main", "drain": True})
+        self.assertTrue(hub.meter.heartbeat("main", a.snapshot()))
+        self.assertTrue(next(n for n in self.report.query({})["nodes"] if n["name"]=="main")["drain"])
+        self.report.drain({"name": "main", "drain": False})
+        self.assertFalse(hub.meter.heartbeat("main", a.snapshot()))
+
+    def test_worker_auth_uses_hub_only_and_drain_changes_health(self):
+        token = "a" * 32
+        hub = self.start(HubServer(0, self.keys, token))
+        worker_keys = ApiKeyStore(self.root / "worker.db", MemorySecretStore())
+        _, local_secret = worker_keys.create("worker-only")
+        meter = RemoteMeter(hub.server_port, "w1", token)
+        worker = self.start(SubscriptionApiServer(
+            ("127.0.0.1", 0), CodexSubscriptionClient(allow_login=False),
+            api_keys=worker_keys, meter=meter,
+        ))
+        eventually(meter.healthy)
+        self.assertEqual(self.post(worker, key=local_secret)[0], 401)
+        self.assertEqual(self.post(worker)[0], 200)
+        self.rows(2)
+        self.assertEqual(self.keys.get(self.key.id).request_count, 1)
+        self.report.drain({"name":"w1", "drain":True})
+        meter.draining = meter._rpc("heartbeat", **worker.snapshot())["drain"]
+        self.assertEqual(self.post(worker)[0], 503)
+        conn = http.client.HTTPConnection("127.0.0.1", worker.server_port)
+        try:
+            conn.request("GET", "/health")
+            self.assertEqual(conn.getresponse().status, 503)
+        finally:
+            conn.close()

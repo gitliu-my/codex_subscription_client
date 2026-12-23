@@ -71,6 +71,8 @@ class DashboardControllerTests(unittest.TestCase):
         self.assertIn("function renderOutput", DASHBOARD_HTML)
         self.assertIn("/api/server/configure", DASHBOARD_HTML)
         self.assertIn('<code id="chatEndpoint">', DASHBOARD_HTML)
+        self.assertIn('<code id="imagesEndpoint">', DASHBOARD_HTML)
+        self.assertIn("$('imagesEndpoint').textContent=`${base}/images/generations`", DASHBOARD_HTML)
         self.assertIn('id="serverToggleBtn"', DASHBOARD_HTML)
         self.assertIn('id="authToggleBtn"', DASHBOARD_HTML)
         self.assertIn('id="authProfileBtn"', DASHBOARD_HTML)
@@ -146,7 +148,7 @@ class DashboardControllerTests(unittest.TestCase):
             stop_service.assert_called_once_with(old_config)
             start_service.assert_called_once_with(new_config)
             self.assertEqual(controller.config, new_config)
-            self.assertEqual(result["config"], new_config)
+            self.assertEqual(result["config"], {k: v for k, v in new_config.items() if k != "api_key"})
             self.assertEqual(
                 json.loads(path.read_text(encoding="utf-8")),
                 new_config,
@@ -289,8 +291,9 @@ class DashboardControllerTests(unittest.TestCase):
     ) -> None:
         server_class.side_effect = OSError(errno.EADDRINUSE, "Address already in use")
 
-        with self.assertRaisesRegex(ValueError, "csub ui --port 8321"):
-            launch_dashboard(open_browser=False)
+        with patch("codex_subscription.ui.DashboardController"):
+            with self.assertRaisesRegex(ValueError, "csub ui --port 8321"):
+                launch_dashboard(open_browser=False)
 
     def test_dashboard_api_requires_page_session(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

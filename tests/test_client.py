@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import base64
+import os
 import tempfile
 import unittest
 import urllib.error
@@ -11,6 +12,7 @@ from unittest.mock import patch
 
 from codex_subscription.client import (
     CodexBackendError,
+    CodexClientProfile,
     CodexResponse,
     CodexSubscriptionClient,
     image_to_url,
@@ -261,6 +263,7 @@ class ClientTests(unittest.TestCase):
         with self.assertRaisesRegex(ResponsesCompatibilityError, "Unsafe.*model"):
             client._build_payload([], None, None, {"model": "other-model"})
 
+    @patch.dict(os.environ, {"CODEX_SUBSCRIPTION_CLIENT_VERSION": ""})
     def test_profile_and_models_are_self_contained(self) -> None:
         client = CodexSubscriptionClient(auth=FakeAuth(), allow_login=False)  # type: ignore[arg-type]
         response = {
@@ -278,13 +281,32 @@ class ClientTests(unittest.TestCase):
                 }
             ]
         }
-        with patch.object(client, "_read_request", return_value=json.dumps(response).encode()):
+        with patch.object(client, "_read_request", return_value=json.dumps(response).encode()) as read:
             models = client.list_models()
 
-        self.assertEqual(client.client_profile.client_version, "0.144.0")
-        self.assertIn("0.144.0", client.client_profile.user_agent)
+        request = read.call_args.args[0]
+        self.assertIn("client_version=0.178.0", request.full_url)
+        self.assertIn("codex-tui/0.178.0", request.get_header("User-agent"))
         self.assertEqual(models[0].slug, "gpt-5.6-luna")
         self.assertEqual(models[0].input_modalities, ("text", "image"))
+
+    @patch.dict(os.environ, {"CODEX_SUBSCRIPTION_CLIENT_VERSION": "0.179.2"})
+    def test_version_override_reaches_catalog_and_inference(self) -> None:
+        client = CodexSubscriptionClient(auth=FakeAuth(), allow_login=False)
+        with patch.object(client, "_read_request", return_value=b'{"models":[]}') as read:
+            client.list_models()
+        request = read.call_args.args[0]
+        self.assertTrue(request.full_url.endswith("?client_version=0.179.2"))
+        self.assertIn("codex-tui/0.179.2", request.get_header("User-agent"))
+        headers = client._headers(TEST_TOKEN, "account-123", "text/event-stream")
+        self.assertEqual(headers["User-Agent"], request.get_header("User-agent"))
+
+    @patch.dict(os.environ, {"CODEX_SUBSCRIPTION_CLIENT_VERSION": "bad\r\nHeader: 1"})
+    def test_invalid_version_rejected_unless_explicit_profile_supplied(self) -> None:
+        with self.assertRaisesRegex(ValueError, "版本"):
+            CodexSubscriptionClient()
+        profile = CodexClientProfile(client_version="0.160.1", user_agent="custom")
+        self.assertIs(CodexSubscriptionClient(client_profile=profile).client_profile, profile)
 
     def test_image_to_url_encodes_local_image(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

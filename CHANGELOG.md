@@ -4,6 +4,28 @@ All notable changes are documented here.
 
 ## Unreleased
 
+## 0.10.0 - 2026-12-23
+
+- Add `csub --version` for verifying the actual executable after an upgrade.
+- Default new configurations to GPT-6 Luna high and support explicit per-account
+  model and image capability probes without changing existing user defaults.
+
+- Add local usage, logs, model health, reference prices, per-application token
+  budgets, expiration, rate and concurrency limits. Keep the existing counters;
+  new inference statistics exclude model discovery and service-control probes.
+- Add optional loopback coordinator, worker health checks, drain and shared
+  accounting. No automatic enrollment or migration of node credentials.
+
+- Add `POST /v1/images/generations` for single-image Base64 responses via the
+  subscription image generation tool, with an endpoint shortcut in the dashboard.
+
+- Distinguish macOS Keychain interaction failures from missing keys and avoid
+  exposing security command output in errors.
+
+- Update the model catalog client version to `0.178.0` and support
+  `CODEX_SUBSCRIPTION_CLIENT_VERSION` for discovery and inference requests.
+- Accept the `persistent` reasoning effort when saving model settings.
+
 ## 0.9.1 - 2026-08-16
 
 - Manage a matching macOS `com.gitliu-my.csub-api` LaunchAgent during API start/stop so

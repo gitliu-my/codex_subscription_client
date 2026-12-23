@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,12 +11,47 @@ from unittest.mock import patch
 from codex_subscription.api_keys import (
     ApiKeyStore,
     FileSecretStore,
+    MacOSKeychainSecretStore,
     MemorySecretStore,
     default_secret_store,
 )
 
 
 class ApiKeyStoreTests(unittest.TestCase):
+    def test_ssh_keychain_write_failure_is_actionable_and_keeps_db_empty(self) -> None:
+        result = subprocess.CompletedProcess(
+            [], 1, "password data for new item: private-data\nUser interaction is not allowed.", ""
+        )
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("codex_subscription.api_keys.sys.platform", "darwin"),
+            patch("codex_subscription.api_keys._run_with_tty_input", return_value=result),
+        ):
+            store = ApiKeyStore(Path(directory) / "keys.db", MacOSKeychainSecretStore())
+            with self.assertRaisesRegex(ValueError, "SSH.*csub ui") as error:
+                store.create("test-app")
+            self.assertNotIn("private-data", str(error.exception))
+            self.assertNotIn("password data", str(error.exception))
+            self.assertEqual(store.list(), [])
+
+    def test_keychain_access_failure_is_not_a_missing_item(self) -> None:
+        with patch("codex_subscription.api_keys.sys.platform", "darwin"):
+            secrets = MacOSKeychainSecretStore()
+        with patch("codex_subscription.api_keys.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 36, "", "OSStatus -25308")
+            for operation in (secrets.get, secrets.delete):
+                with self.assertRaisesRegex(ValueError, "当前会话") as error:
+                    operation("account")
+                self.assertNotIn("未找到", str(error.exception))
+            run.return_value = subprocess.CompletedProcess([], 44, "", "")
+            with self.assertRaisesRegex(ValueError, "未找到"):
+                secrets.get("account")
+            secrets.delete("account")
+            run.return_value = subprocess.CompletedProcess([], 1, "private-data", "private-data")
+            with self.assertRaisesRegex(ValueError, "退出码 1") as error:
+                secrets.get("account")
+            self.assertNotIn("private-data", str(error.exception))
+
     def test_file_secret_store_round_trip_permissions_and_delete(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "secrets"

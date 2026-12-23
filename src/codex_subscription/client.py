@@ -6,6 +6,7 @@ import base64
 import json
 import mimetypes
 import os
+import re
 import secrets
 import ssl
 import struct
@@ -26,18 +27,27 @@ from .transport import urlopen
 
 DEFAULT_BACKEND_URL = "https://chatgpt.com/backend-api/codex/responses"
 DEFAULT_MODELS_URL = "https://chatgpt.com/backend-api/codex/models"
+DEFAULT_CLIENT_VERSION = "0.178.0"
 
 
 @dataclass(frozen=True)
 class CodexClientProfile:
     """Self-contained Codex protocol identity; no local Codex install is required."""
 
-    client_version: str = "0.144.0"
-    user_agent: str = (
-        "codex-tui/0.144.0 (Mac OS 26.5.1; arm64) "
-        "iTerm.app/3.6.11 (codex-tui; 0.144.0)"
-    )
+    client_version: str = DEFAULT_CLIENT_VERSION
+    user_agent: str = ""
     originator: str = "codex-tui"
+
+    def __post_init__(self) -> None:
+        version = self.client_version
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+            raise ValueError("Codex 客户端版本格式应为 x.y.z，例如 0.178.0。")
+        if not self.user_agent:
+            object.__setattr__(
+                self, "user_agent",
+                f"codex-tui/{version} (Mac OS 26.5.1; arm64) "
+                f"iTerm.app/3.6.11 (codex-tui; {version})",
+            )
 
 
 DEFAULT_CLIENT_PROFILE = CodexClientProfile()
@@ -95,9 +105,11 @@ class CodexSubscriptionClient:
         auth: CodexOAuth | None = None,
         backend_url: str = DEFAULT_BACKEND_URL,
         models_url: str = DEFAULT_MODELS_URL,
-        client_profile: CodexClientProfile = DEFAULT_CLIENT_PROFILE,
+        client_profile: CodexClientProfile | None = None,
         verified_models: VerifiedModelStore | None = None,
+        event_observer: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
+        self.event_observer = event_observer
         self.model = model or os.getenv("CODEX_SUBSCRIPTION_MODEL", DEFAULT_MODEL)
         self.reasoning_effort = reasoning_effort or os.getenv(
             "CODEX_SUBSCRIPTION_REASONING_EFFORT", DEFAULT_REASONING_EFFORT
@@ -111,7 +123,10 @@ class CodexSubscriptionClient:
         self.auth = auth or CodexOAuth()
         self.backend_url = backend_url
         self.models_url = models_url
-        self.client_profile = client_profile
+        version = os.getenv("CODEX_SUBSCRIPTION_CLIENT_VERSION", "").strip()
+        self.client_profile = client_profile or (
+            CodexClientProfile(client_version=version) if version else DEFAULT_CLIENT_PROFILE
+        )
         self.verified_models = verified_models or VerifiedModelStore()
 
     def generate(
@@ -172,7 +187,18 @@ class CodexSubscriptionClient:
         """Yield upstream Responses SSE events as soon as they arrive."""
 
         payload = self._build_payload(input_items, tools, instructions, extra_body)
-        yield from self._stream_authenticated(payload)
+        events = self._stream_authenticated(payload)
+        if self.event_observer is None:
+            yield from events
+            return
+        try:
+            for event in events:
+                self.event_observer(event)
+                yield event
+        finally:
+            close = getattr(events, "close", None)
+            if close:
+                close()
 
     def list_models(self) -> list[SubscriptionModel]:
         """Return upstream models plus explicitly probed models for this account."""

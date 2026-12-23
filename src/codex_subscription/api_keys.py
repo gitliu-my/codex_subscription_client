@@ -17,7 +17,7 @@ import tempfile
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, Protocol
@@ -62,7 +62,7 @@ class MacOSKeychainSecretStore:
         )
         if result.returncode != 0:
             raise ValueError(
-                f"无法将 API Key 写入 macOS Keychain：{_command_error(result)}"
+                f"无法将 API Key 写入 macOS Keychain：{_keychain_error(result)}"
             )
 
     def get(self, account: str) -> str:
@@ -82,7 +82,7 @@ class MacOSKeychainSecretStore:
         )
         if result.returncode != 0:
             raise ValueError(
-                "macOS Keychain 中未找到该 API Key，请删除后重新创建。"
+                f"无法从 macOS Keychain 读取 API Key：{_keychain_error(result)}"
             )
         secret = result.stdout.rstrip("\r\n")
         if not secret:
@@ -105,7 +105,7 @@ class MacOSKeychainSecretStore:
         )
         if result.returncode not in {0, 44}:
             raise ValueError(
-                f"无法从 macOS Keychain 删除 API Key：{_command_error(result)}"
+                f"无法从 macOS Keychain 删除 API Key：{_keychain_error(result)}"
             )
 
 
@@ -206,6 +206,7 @@ class ApiKeyRecord:
     updated_at: str
     last_used_at: str | None
     request_count: int
+    limits: dict[str, int] = field(default_factory=dict)
 
     def public(self) -> dict[str, object]:
         return {
@@ -228,6 +229,7 @@ class ApiKeyRecord:
             "updated_at": self.updated_at,
             "last_used_at": self.last_used_at,
             "request_count": self.request_count,
+            "limits": self.limits,
         }
 
     def allows(self, model: str, reasoning_effort: str) -> bool:
@@ -398,6 +400,26 @@ class ApiKeyStore:
             )
         return self.get(record.id)
 
+    def set_limits(self, selector: str, limits: object) -> ApiKeyRecord:
+        record = self._resolve(selector)
+        if record.is_system:
+            raise ValueError("默认兼容 Key 不可配置配额。")
+        allowed = {"rpm", "tpm", "concurrency", "daily", "monthly", "total",
+                   "expires_at", "reserve"}
+        if not isinstance(limits, dict) or not limits.keys() <= allowed:
+            raise ValueError("配额字段无效。")
+        for name, value in limits.items():
+            if type(value) is not int or not 1 <= value <= 10**14:
+                raise ValueError(f"{name} 必须是正整数。")
+            if name == "expires_at" and value > 253402300799:
+                raise ValueError("过期时间无效。")
+        with self._connection() as connection:
+            connection.execute(
+                "UPDATE api_keys SET limits_json=?, updated_at=? WHERE id=?",
+                (json.dumps(limits), _now(), record.id),
+            )
+        return self.get(record.id)
+
     def delete(self, selector: str) -> None:
         record = self._resolve(selector)
         if record.is_system:
@@ -417,6 +439,9 @@ class ApiKeyStore:
                 (fingerprint,),
             ).fetchone()
             if row is None:
+                return None
+            expires_at = _record(row).limits.get("expires_at")
+            if expires_at and expires_at <= time.time():
                 return None
             connection.execute(
                 """
@@ -507,6 +532,8 @@ class ApiKeyStore:
                 connection.execute(
                     "ALTER TABLE api_keys ADD COLUMN permissions_json TEXT"
                 )
+            if "limits_json" not in columns:
+                connection.execute("ALTER TABLE api_keys ADD COLUMN limits_json TEXT")
         self._secure_files()
 
     def _connect(self) -> sqlite3.Connection:
@@ -548,6 +575,7 @@ def _record(row: sqlite3.Row | dict[str, object]) -> ApiKeyRecord:
             str(row["last_used_at"]) if row["last_used_at"] is not None else None
         ),
         request_count=int(row["request_count"]),
+        limits=json.loads(row["limits_json"] or "{}"),
     )
 
 
@@ -633,8 +661,21 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _command_error(result: subprocess.CompletedProcess[str]) -> str:
-    return (result.stderr or result.stdout or f"exit {result.returncode}").strip()
+def _keychain_error(result: subprocess.CompletedProcess[str]) -> str:
+    # The PTY combines prompts and diagnostics. Never return its transcript to the UI.
+    detail = f"{result.stderr or ''}\n{result.stdout or ''}".lower()
+    if any(marker in detail for marker in (
+        "user interaction is not allowed", "errsecinteractionnotallowed", "-25308"
+    )):
+        return (
+            "当前会话无法访问钥匙串。请在这台 Mac 的桌面确认「登录」钥匙串已解锁。"
+            "若管理页由 SSH 启动，请退出该管理页进程，再从桌面终端运行 csub ui。"
+        )
+    if result.returncode == 44:
+        return "未找到对应的钥匙串条目。"
+    if result.returncode == 124:
+        return "操作超时，请检查 Mac 桌面是否有待确认的钥匙串授权提示。"
+    return f"钥匙串操作失败（退出码 {result.returncode}）。"
 
 
 def _run_with_tty_input(

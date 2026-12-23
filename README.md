@@ -12,16 +12,17 @@ OpenAI-compatible API，并提供命令行工具与浏览器管理页面。
 > 使用前请自行确认账号、订阅和适用条款允许你的使用方式。不要共享 token、转售
 > 账号或用它绕过订阅限制。
 
-当前版本：`0.9.1`（alpha）。项目不依赖本机 Codex CLI，也不经过模型中间商。
+当前版本：`0.10.0`（alpha）。项目不依赖本机 Codex CLI，也不经过模型中间商。
 
 ## 功能
 
 - OAuth Authorization Code + PKCE 网页登录。
 - 本地保存 access/refresh token，并在过期时刷新。
 - 实时查询当前账号和客户端 profile 可用的订阅模型。
+- [用量统计、请求日志、模型健康、应用配额与可选多节点协作](#用量与配额)。
 - 文本、图片和结构化 function calling。
 - Python SDK。
-- 本地 `/v1/models`、`/v1/responses` 和 `/v1/chat/completions`。
+- 本地 `/v1/models`、`/v1/responses`、`/v1/chat/completions` 和 `/v1/images/generations`。
 - 每个应用独立 API Key，可从 CLI 或本机管理页创建、查看、复制、重命名、
   配置模型/推理档位白名单、禁用和删除；应用 Key 原始值保存在系统安全存储中。
 - 宽屏管理 UI：登录、模型选择、服务启停、图片输入，以及订阅直连/本地 API
@@ -47,6 +48,7 @@ brew install gitliu-my/tap/csub
 ```bash
 brew update
 brew upgrade csub
+csub --version
 csub restart
 ```
 
@@ -141,6 +143,11 @@ csub config \
 ```
 
 新安装默认使用 `gpt-6-luna` / `high`，升级不会覆盖已保存的设置。
+上游会按客户端版本返回不同的模型目录。可用
+`CODEX_SUBSCRIPTION_CLIENT_VERSION=0.178.0 csub models --no-login` 临时查询。
+管理页和 API 各自读取启动环境，修改后请重启对应进程。使用 LaunchAgent 时，
+后台 API 从该任务的 `EnvironmentVariables` 读取覆盖值。
+
 如果上游模型目录尚未列出已开放的新模型，可显式验证并切换：
 
 ```bash
@@ -230,7 +237,7 @@ csub ui
 `~/.codex_subscription/auth.json`，API Key 元数据保存到权限为 `0600` 的
 `~/.codex_subscription/api_keys.db`。应用 Key 原始值在 macOS 存入 Keychain，在 Linux
 存入权限为 `0600` 的 `~/.codex_subscription/secrets/`。管理页将服务默认
-配置、单次请求调试和应用 Key 权限分别放在 `API 控制台`、`API 调试台` 与 `API Keys` 三个
+配置、单次请求调试和应用 Key 权限分别放在 `服务配置`、`API 调试台` 与 `API Keys` 三个
 视图中；侧栏显示当前 ChatGPT 姓名，悬停或点击可查看邮箱、订阅类型与 Account ID，
 不会显示 OAuth token。控制台中的接口地址由本机端口自动生成，只读并可直接复制。调试台支持文本与
 最多四张图片，并可分别验证订阅后端、`/v1/responses` 和
@@ -238,8 +245,68 @@ csub ui
 耗时、总耗时、实时/最终输出速率和输入/输出/总 Token；结果页同时保留文本、原始事件
 和脱敏后的实际请求。开启“图片生成”后，实验台会通过 Responses 的
 `image_generation` 工具按输出顺序展示文字和图片，并提供质量、尺寸与下载控制。
+
+macOS 上若创建或查看 Key 提示 `User interaction is not allowed`，请先确认
+「登录」钥匙串已解锁。如果管理页是通过 SSH 启动的，请退出该管理页进程，
+从这台 Mac 的桌面终端重新运行 `csub ui`，然后刷新页面。无需删除已有 Key 或重启 API。
 管理页中的 `API Keys` 独立视图可按 Key 配置模型与推理档位白名单，修改后对运行中的
 API 服务立即生效。
+
+## 用量与配额
+
+升级前备份用户目录中的配置与 SQLite 数据（停服后备份，或使用 SQLite 在线备份）。
+分别重启 API 和管理页。数据库自动增量更新，保留原 Key、权限和历史次数，不回填历史
+Token；旧版进程不执行新配额。单机模式无需启动其他组件。
+
+- **概览、用量统计**：按时间、应用、模型、节点和接口筛选，查看输入、输出、缓存、
+  推理、图片、成功率、首字延迟和速率。在模型管理中按请求模型设置每百万 Token
+  参考价（美元），历史估算使用当前价格，不代表实际订阅账单，不计算独立图片费用。
+- **请求日志**：按结果过滤、翻页查看详情。响应头 `X-Request-ID` 对应详情里的请求 ID。
+  API 推理 POST 都有记录，包含拒绝；`/models`、探活、控制、订阅直连、CLI ask 和
+  主动验证不计入。推理成功率排除参数、拒绝、排队超时及客户端取消。首字取网关收到的
+  首个非空文本增量，不是 HTTP 首包；无文本时不计。生成速率用非推理输出 Token
+  除以首字至完成的时长。上游未返回的总用量标为未知，不推算出账单。
+- **模型管理**：模型目录、实测能力、最近成功与异常、P95 首字和手动验证。验证按钮
+  会在确认后发出一次真实请求。API 调试台可临时指定应用 Key，发送后输入框清空。
+- **API Keys**：滑杆图标打开配额。留空不限；达到 80% 在概览和列表提示。默认兼容
+  Key 仅供本机兼容和控制，不适用应用配额。使用应用 Key 做限流测试。
+
+```bash
+csub keys limits csub_live_ab12cd34
+csub keys limits csub_live_ab12cd34 --set '{"daily":1000000,"monthly":9000000,"total":50000000,"rpm":60,"tpm":64000,"concurrency":3,"reserve":1024}'
+csub keys limits csub_live_ab12cd34 --set '{}'
+```
+
+`--set` **整体替换**，还可传 `expires_at`（Unix 秒，过期返回 403）。按 UTC 自然分钟、
+日、月和累计用量结算，图表按浏览器本地时间展示。RPM 在准入时计数，单 Key 并发含
+等待全局槽位的请求。限额用尽返回 429。每个 Token 受限请求预留 `reserve`（默认
+1024，最多为剩余额度）；按请求开始周期用上游实际总数结算，不重复累加缓存和推理。
+上游不能强制输出上限，**在途请求可能超出配额，超限后阻止新请求，不截断 SSE**。
+已发出但未收到 usage 的请求保守保留预留数，单独显示，不混入实测 Token。已知
+参数错误、排队失败和上游明确拒绝会退回 Token 预留。未配置额度时统计异步写入，
+刚开启限额可能有短暂的统计延迟。清空限制不清除账本。统计用于个人运维，不作财务结算。
+
+### 可选双机模式
+
+1. 在稳定的中心主机以同一个系统用户运行 `csub hub --port 8330` 和 `csub ui`。
+   首次启动产生 `~/.codex_subscription/hub.token`，不要打印或提交它。
+   中心不需要 OAuth 即可管理应用 Key 和统计。使用中心主机创建的应用 Key；
+   不会自动迁移其他机器的 Key、Keychain、历史用量或控制凭据。
+2. 每台受信工作节点单独登录 ChatGPT。通过安全文件传输给节点分发上述专用文件
+   （权限 0600，可用 `CSUB_HUB_TOKEN_FILE` 指定）。通过受保护隧道访问中心回环端口，
+   例如在每台工作节点执行 `ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:18330:127.0.0.1:8330 user@hub`。
+3. 节点各自以唯一名称运行，如
+   `CSUB_NODE=primary CSUB_HUB_PORT=18330 csub serve --no-login`，另一台改成 `backup`。
+   持久化部署时把两项环境变量配置在实际运行 serve 的服务管理器中；不要把集群节点
+   以无环境变量的单机模式重启。节点模型接口只接受中心应用 Key，本地控制仍使用本机
+   控制 Key。管理页的服务配置、模型目录和登录只控制当前机器，统一统计和权限看中心页。
+4. 在中心「服务节点」查看心跳、并发、掉报和流量。暂停接流后在下个心跳
+   （约 5 秒）停止接收新推理，`/health` 返回 503；恢复后重新接流。外部主备代理
+   须自行配置 HTTP 健康检查和备用路由；已建立的流不能迁移。先验证备用健康再维护主机。
+5. 中心或隧道不可用时节点拒绝新推理（503），不回退到独立额度。恢复中心和隧道后
+   检查心跳及用量；中心是单点，勿部署在可能同时离线的备用机上。普通上报采用有界
+   内存队列和有限重试，异常退出或长期断线可能漏记。持有 hub.token 的工作节点均须
+   可信；不要公开中心、管理页或控制路由。退出集群前停止分流，再移除节点环境变量。
 
 ## 本地 API
 
@@ -297,6 +364,34 @@ curl http://127.0.0.1:8317/v1/chat/completions \
   }'
 ```
 
+**生成一张图片**
+
+`POST /v1/images/generations` 把提示词交给订阅模型的 Responses
+`image_generation` 工具。调用会消耗订阅额度。使用该 Key 有权访问且支持绘图的
+订阅模型，省略 `model` 和 `reasoning_effort` 时沿用服务默认值。
+接口不会把独立图片模型名自动映射到其他订阅模型。
+
+```bash
+curl --fail-with-body http://127.0.0.1:8317/v1/images/generations \
+  -H "Authorization: Bearer $CSUB_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"gpt-6-luna","prompt":"白底上的蓝色圆形","size":"1024x1024","quality":"low"}' \
+  -o image.json
+python3 -c 'import base64,json,pathlib; pathlib.Path("image.png").write_bytes(base64.b64decode(json.load(open("image.json"))["data"][0]["b64_json"]))'
+```
+
+设置 `CSUB_API_KEY` 后运行示例。成功响应包含 Unix 时间戳 `created` 和
+`data[0].b64_json`，上游提供修改后的提示词时还包含 `data[0].revised_prompt`。
+服务不托管图片。Siri 大模型的中转绘图可将 `ImageProvider` 设为 `relay`，
+`ImageModel` 填上述订阅模型名，`RelayURL` 写到 `/v1`。客户端还需要启用图片回传脚本。
+
+- 必填 `prompt`。只支持单张非流式返回，可省略 `n=1`、`stream=false`、`response_format=b64_json`。
+- `size` 可选 `auto`、`1024x1024`、`1536x1024`、`1024x1536`。`quality` 可选 `auto`、`low`、`medium`、`high`。
+- `output_format` 支持 `png`（默认）、`jpeg`、`webp`。后两者可设 `output_compression`（0 到 100 的整数）。
+  `background` 支持 `auto`、`opaque`、`transparent`，透明背景仅适用于 PNG 和 WebP。具体能力取决于上游模型。
+- 参数不支持时返回 `400`。Key 未获授权使用指定模型或档位时返回 `403`。
+  上游没有返回可用图片时返回 `502`。需要实时进度时可使用 `/v1/responses` 的流式工具调用。
+
 浏览器扩展来源默认允许 CORS，普通网页来源默认拒绝。确实需要额外网页来源时，可通过
 `CODEX_SUBSCRIPTION_ALLOWED_ORIGINS` 传入逗号分隔的完整 Origin；只应添加你信任的
 来源。
@@ -353,6 +448,7 @@ for model in client.list_models():
 | 变量 | 用途 |
 | --- | --- |
 | `CODEX_SUBSCRIPTION_MODEL` | 默认模型，新安装默认 `gpt-6-luna`。 |
+| `CODEX_SUBSCRIPTION_CLIENT_VERSION` | Codex 客户端版本（默认 `0.178.0`，格式 `x.y.z`），用于模型目录查询和默认 User-Agent。SDK 显式传入的 `client_profile` 优先。 |
 | `CODEX_SUBSCRIPTION_REASONING_EFFORT` | 默认推理档，新安装默认 `high`。 |
 | `CODEX_SUBSCRIPTION_TOKEN_FILE` | token 文件，默认 `~/.codex_subscription/auth.json`。 |
 | `CODEX_SUBSCRIPTION_SECRETS_DIR` | Linux 应用 Key 原始值目录，默认 `~/.codex_subscription/secrets`。 |
@@ -370,7 +466,7 @@ for model in client.list_models():
 
 - API 和管理页只允许监听 `127.0.0.1`/`localhost`；不要通过反向代理公开到网络。
 - API 始终要求随机或显式 Bearer Key，`/health` 仅返回最小健康状态。
-- 管理页使用随机会话 Cookie、同源检查和 CSRF 请求头，不返回账号 ID 或 token 路径。
+- 管理页使用随机会话 Cookie、同源检查和 CSRF 请求头，账号详情仅在本机管理页可见。
 - 应用 Key 的原始值在 macOS 保存在 Keychain，在 Linux 保存在仅当前用户可读的独立
   密钥文件中；SQLite 只保存不可逆指纹和使用元数据。
   OAuth token 和默认兼容 Key 仍受本机用户权限保护，不要提交、分享或粘贴到 Issue。
@@ -387,7 +483,7 @@ for model in client.list_models():
 - `stream=true` 会实时转发文本与工具参数增量；事件片段不保证恰好对应一个字符。
 - Responses 只实现上表列出的参数子集；不支持或未知参数会在本地明确返回 `400`。
 - 暂未提供 Anthropic `/v1/messages`，不能直接替代 CLIProxyAPI 驱动 Claude Code。
-- 暂未提供按 Key 的速率限制和 Token 配额，不能仅依靠它直接暴露公网服务。
+- 按应用 Key 的限流和配额不替代公网入口的认证、连接保护和网络隔离。
 - 模型名称、可用推理档位和多模态能力由后端实时返回，不能保证长期不变。
 
 退出登录并删除本项目保存的 token：
@@ -429,11 +525,7 @@ csub models --verify gpt-6-luna --capability image_generation --reasoning-effort
 验证结果仅写本机 `verified_models.json`，按账号和后端隔离，不保存测试图片。
 `/v1/models` 的 `metadata.verified_capabilities` 返回已验证的图片能力；
 看图成功后 `input_modalities` 包含 `image`，不会因重启或刷新模型列表丢失。
-主站同步输入模态后，还需按已验证结果启用其绘图开关；刷新保留管理员的工具开关选择。
 官方模型能力与订阅账号实际可用性不同，验证结果是一次实测记录，未来仍可能变化。
-
-2026-10-02：远端 Mac 的 csub Responses 链路，GPT-6 Luna、Sol、6.1 Sol、Astra
-分别通过色块识别和真实 PNG 生成测试，返回模型名称与请求一致。主站使用同一链路。
 
 #### macOS 源码运行时回退
 
