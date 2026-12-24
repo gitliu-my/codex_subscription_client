@@ -23,7 +23,11 @@ CLI / browser dashboard / Python caller
   renew in-flight leases; after 15 minutes without renewal the sweeper releases abandoned
   concurrency and retains reserved tokens as estimates.
 - `reports.py`: dashboard-only snapshot queries, hourly/daily series and versioned full-day
-  cache. Histograms are merged across intervals for P95, never averaged.
+  cache. Histograms are merged across intervals for P95, never averaged. Cache hit rates
+  use sums over inputs with reported reads. Nullable write counters preserve unknowns.
+- `pricing.py`: offline OpenAI Standard reference prices. Group by per-request context tier
+  and write durations before summing. Apply current overrides after reading cached slices;
+  reference USD and savings never enter the token or weekly-points ledger.
 - `subscription.py`: read-only allowance polling and local budget policy. Keep just the
   account fingerprint, window timings, used percentages and local cycle ID. The API or Hub
   owns the background poller; requests use the cached window without an upstream lookup.

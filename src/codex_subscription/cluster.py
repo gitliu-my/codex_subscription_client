@@ -18,7 +18,7 @@ from pathlib import Path
 
 from .api_keys import ApiKeyRecord, ApiKeyStore
 from .meter import Meter
-from .metrics import OUTCOMES, ROUTES, Observation, label
+from .metrics import OUTCOMES, ROUTES, WRITE_FIELDS, Observation, label
 
 
 def hub_token(create=False):
@@ -42,6 +42,9 @@ def node_name(value):
 
 
 def _validate_event(event, node):
+    if isinstance(event, dict):
+        for name in WRITE_FIELDS:
+            event.setdefault(name, None)  # Workers predating cache-write reporting.
     if not isinstance(event, dict) or event.keys() != Observation.__dataclass_fields__.keys():
         raise ValueError
     if event["route"] not in ROUTES or event["outcome"] not in OUTCOMES or event["node"] != node:
@@ -55,7 +58,7 @@ def _validate_event(event, node):
                              "node", "rid", "outcome"}:
         v = event[k]
         if v is None and k in {"first_ms", "rate", "input_tokens", "output_tokens",
-                              "cached", "reasoning", "total"}:
+                              "cached", "reasoning", "total", *WRITE_FIELDS}:
             continue
         if type(v) not in (int, float) or not 0 <= v <= 10**14:
             raise ValueError

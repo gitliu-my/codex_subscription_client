@@ -4,6 +4,15 @@ All notable changes are documented here.
 
 ## Unreleased
 
+## 0.12.0 - 2026-12-24
+
+- Add daily usage, weighted input cache hit rates, read/write breakdowns and trends
+  by application and requested model. Unknown writes remain unset on older rows.
+- Include offline OpenAI Standard estimates for 11 models, short/long context tiers,
+  cache-write durations and net savings. Existing manual prices take precedence.
+  Subscription budgets and token limits are unchanged. Restart both dashboard and
+  API after upgrade; for optional clusters upgrade the hub before workers.
+
 ## 0.11.1 - 2026-12-24
 
 - Set the default GPT-6.1 Terra conversion to 475 million tokens per 10,000 local

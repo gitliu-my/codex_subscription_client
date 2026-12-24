@@ -12,8 +12,8 @@ from unittest.mock import Mock, patch
 
 from codex_subscription.api_keys import ApiKeyStore, MemorySecretStore
 from codex_subscription.client import CodexBackendError, CodexSubscriptionClient
-from codex_subscription.cluster import HubServer, RemoteMeter
-from codex_subscription.meter import Meter, balances, periods
+from codex_subscription.cluster import HubServer, RemoteMeter, _validate_event
+from codex_subscription.meter import SCHEMA, Meter, balances, periods
 from codex_subscription.metrics import Observation, ROUTES
 from codex_subscription.reports import Reports
 from codex_subscription.server import SubscriptionApiHandler, SubscriptionApiServer
@@ -30,7 +30,10 @@ def events(client, payload):
             "model": "resolved",
             "usage": {
                 "input_tokens": 11, "output_tokens": 5, "total_tokens": 16,
-                "input_tokens_details": {"cached_tokens": 8},
+                "input_tokens_details": {
+                    "cached_tokens": 8, "cache_write_tokens": 3,
+                    "cache_write_tokens_details": {"ttl_30m_tokens": 1, "ttl_12h_tokens": 2},
+                },
                 "output_tokens_details": {"reasoning_tokens": 3},
             },
         },
@@ -108,6 +111,12 @@ class PlatformTests(unittest.TestCase):
         report = self.report.query({})
         self.assertEqual(report["summary"]["tokens"], 64)
         self.assertEqual(report["summary"]["cached"], 32)
+        self.assertEqual(report["summary"]["cache_write"], 12)
+        self.assertEqual(report["summary"]["non_cached"], 12)
+        self.assertAlmostEqual(report["summary"]["hit_rate"], 800 / 11)
+        self.assertEqual(report["by_key"][0]["write_30m"], 4)
+        self.assertEqual(report["by_model"][0]["write_12h"], 8)
+        self.assertEqual(rows[0]["cache_write"], 3)
         self.assertEqual(report["summary"]["reasoning"], 12)
         self.assertEqual(report["by_key"][0]["success"], 4)
         self.assertEqual(report["by_model"][0]["name"], "demo")
@@ -249,6 +258,108 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(self.report.query({})["prices"]["demo"]["output"], 3)
         self.report.price({"model": "demo", "remove": True})
         self.assertFalse(self.report.query({})["prices"])
+
+    def record_usage(self, at, input_tokens, cached, *, model="gpt-6.3-astra", **details):
+        obs = Observation(self.key.id, ROUTES[0], at=at, model=model, outcome="success")
+        obs.observe({"type": "response.completed", "response": {"usage": {
+            "input_tokens": input_tokens, "output_tokens": 10,
+            "input_tokens_details": {"cached_tokens": cached, **details},
+            "output_tokens_details": {"reasoning_tokens": 4},
+        }}})
+        with self.keys._connection() as db:
+            Meter._save(db, obs.finish(), True, False, True)
+
+    def test_day_boundaries_weighted_hits_and_unknown_reads(self):
+        midnight = int(time.time() // 86400) * 86400 - 28800
+        self.record_usage(midnight - 1, 100, 90)
+        self.record_usage(midnight, 900, 0)
+        self.record_usage(midnight + 10, 500, None)
+        data = self.report.query({"start": midnight-600, "end": midnight+600, "offset": 28800})
+        self.assertEqual(data["step"], 3600)
+        self.assertEqual([r["bucket"] for r in data["daily"]], [midnight, midnight-86400])
+        self.assertEqual([r["hit_rate"] for r in data["daily"]], [0, 90])
+        self.assertEqual([r["hit_rate"] for r in data["series"]], [90, 0])
+        for r in (data["summary"], data["by_key"][0], data["by_model"][0]):
+            self.assertEqual(r["hit_rate"], 9)
+            self.assertEqual(r["non_cached"], 910)
+            self.assertEqual(r["input_tokens"], 1500)
+            self.assertEqual(r["tokens"], 1530)
+            self.assertEqual(r["priced_tokens"], 1020)
+            self.assertEqual((r["read_samples"], r["write_samples"]), (2, 0))
+        empty = self.report.query({"model": "unused"})["summary"]
+        self.assertIsNone(empty["hit_rate"])
+        self.assertIsNone(empty["cost_usd"])
+
+    def test_standard_price_by_request_context_write_duration_and_overrides(self):
+        day = (int(time.time() // 86400) - 1) * 86400
+        args = {"start": day, "end": day + 86400}
+        self.record_usage(day, 272000, 200000, cache_write_tokens=3000,
+                          cache_write_tokens_details={"ttl_30m_tokens": 1000, "ttl_12h_tokens": 2000})
+        self.record_usage(day+1, 272001, 270000)
+        self.record_usage(day+2, 5, 0, model="gpt-reserve")
+        data = self.report.query(args)
+        expected = (69000*8 + 200000*.4 + 1000*10 + 2000*20 + 10*40
+                    + 2001*16 + 270000*.8 + 10*60) / 1e6
+        for row in (data["summary"], data["by_key"][0], data["by_model"][0], data["daily"][0]):
+            self.assertAlmostEqual(row["cost_usd"], expected)
+            self.assertAlmostEqual(row["savings_usd"], (272000*8+272001*16+1000)/1e6-expected)
+            self.assertEqual(row["priced_tokens"], 544021)
+        self.assertIsNone(data["by_model"][1]["cost_usd"])
+        custom = {"model": "gpt-6.3-astra", "input": 1, "output": 2, "cached": .1}
+        self.report.price(custom)
+        self.assertEqual(self.report.query(args)["summary"]["priced_tokens"], 272011)
+        self.report.price(dict(custom, write_30m=1.25, write_12h=2.5))
+        self.assertAlmostEqual(self.report.query(args)["summary"]["cost_usd"],
+                               (71001 + 47000 + 40 + 1250 + 5000)/1e6)
+        self.report.price({"model": custom["model"], "remove": True})
+        self.assertAlmostEqual(self.report.query(args)["summary"]["cost_usd"], expected)
+        with self.assertRaises(ValueError):
+            self.report.price(dict(custom, write_30m=-1))
+
+    def test_partial_write_pricing_excludes_only_unpriced_requests(self):
+        now = time.time()
+        for duration in ("ttl_30m_tokens", "ttl_12h_tokens"):
+            self.record_usage(now, 100, 50, cache_write_tokens=50,
+                              cache_write_tokens_details={duration: 50})
+        self.report.price({"model": "gpt-6.3-astra", "input": 1, "output": 5,
+                           "cached": .1, "write_30m": 2})
+        s = self.report.query({})["summary"]
+        self.assertEqual((s["tokens"], s["priced_tokens"]), (220, 110))
+        self.assertAlmostEqual(s["cost_usd"], .000155)
+
+    def test_incomplete_writes_do_not_get_a_guessed_rate(self):
+        now = time.time()
+        self.record_usage(now-2, 500, 250, cache_write_tokens=100)
+        self.record_usage(now-1, 500, 250, cache_write_tokens=50,
+                          cache_write_tokens_details={"ttl_30m_tokens": 30, "ttl_12h_tokens": 50})
+        self.record_usage(now, 500, 250,
+                          cache_write_tokens_details={"ttl_30m_tokens": 0, "ttl_12h_tokens": 250})
+        summary = self.report.query({})["summary"]
+        self.assertEqual(summary["cache_write"], 400)
+        self.assertEqual(summary["priced_tokens"], 510)
+        self.assertAlmostEqual(summary["cost_usd"], (250*.4+250*20+10*40)/1e6)
+        self.assertLess(summary["savings_usd"], 0)
+
+    def test_legacy_database_and_hub_event_keep_missing_writes_unknown(self):
+        old = ApiKeyStore(self.root / "legacy.db", MemorySecretStore())
+        with old._connection() as db:
+            db.executescript(SCHEMA)
+            db.execute("INSERT INTO prices VALUES ('old', 1, 3, .5)")
+            db.execute("INSERT INTO requests (rid,at,model,input_tokens,cached,output_tokens,total) "
+                       "VALUES ('old',?,'old',100,40,10,110)", (time.time(),))
+        for _ in range(2):
+            report = Reports(old)
+            summary = report.query({})["summary"]
+            self.assertEqual(summary["write_samples"], 0)
+            self.assertAlmostEqual(summary["cost_usd"], .00011)
+            self.assertIsNone(report.query({"logs": True})["logs"][0]["cache_write"])
+        event = Observation("", ROUTES[0], node="test").finish()
+        for name in ("cache_write", "write_30m", "write_12h"):
+            del event[name]
+        _validate_event(event, "test")
+        self.assertIsNone(event["cache_write"])
+        with self.assertRaises(ValueError):
+            _validate_event(dict(event, write_12h=-1), "test")
 
     def test_daily_cache_late_events_and_weighted_p95(self):
         today = int(time.time() // 86400) * 86400

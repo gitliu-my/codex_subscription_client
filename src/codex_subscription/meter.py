@@ -13,7 +13,7 @@ from typing import Iterator
 
 from .api_keys import ApiKeyRecord, ApiKeyStore, _now, _record
 from .auth import CodexOAuthError
-from .metrics import Observation
+from .metrics import Observation, WRITE_FIELDS
 from . import subscription
 
 SCHEMA = """
@@ -91,6 +91,14 @@ def _charge(db, key_id, at, tokens, calls, estimated=0):
 def initialize(store: ApiKeyStore) -> None:
     with store._connection() as db:
         db.executescript(SCHEMA + subscription.SCHEMA)
+        # The dashboard and API can start concurrently on an existing database.
+        db.execute("BEGIN IMMEDIATE")
+        for table, names, kind in (("requests", WRITE_FIELDS, "INTEGER"),
+                                   ("prices", ("write_30m", "write_12h"), "REAL")):
+            columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+            for name in names:
+                if name not in columns:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
 
 
 class Meter:

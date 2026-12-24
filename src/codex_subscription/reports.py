@@ -8,6 +8,7 @@ import threading
 import time
 from collections import Counter, OrderedDict
 
+from . import pricing
 from .api_keys import ApiKeyStore
 from .meter import balances, initialize
 from .metrics import OUTCOMES, ROUTES, label
@@ -36,7 +37,14 @@ COUNT(*) FILTER (WHERE outcome IN ('denied','invalid','unavailable')) AS rejecte
 COUNT(*) FILTER (WHERE outcome='success' AND total IS NULL) AS missing,
 COALESCE(SUM(total),0) AS tokens,
 COALESCE(SUM(input_tokens),0) AS input_tokens, COALESCE(SUM(output_tokens),0) AS output_tokens,
-COALESCE(SUM(cached),0) AS cached, COALESCE(SUM(reasoning),0) AS reasoning,
+COALESCE(SUM(cached) FILTER (WHERE cached BETWEEN 0 AND input_tokens),0) AS cached,
+COALESCE(SUM(reasoning),0) AS reasoning,
+COUNT(*) FILTER (WHERE cached BETWEEN 0 AND input_tokens) AS read_samples,
+COUNT(cache_write) AS write_samples,
+COUNT(input_tokens) AS input_samples, COUNT(reasoning) AS reasoning_samples,
+COALESCE(SUM(input_tokens) FILTER (WHERE cached BETWEEN 0 AND input_tokens),0) AS measured_input,
+COALESCE(SUM(cache_write),0) AS cache_write,
+COALESCE(SUM(write_30m),0) AS write_30m, COALESCE(SUM(write_12h),0) AS write_12h,
 COALESCE(SUM(images_in),0) AS images_in, COALESCE(SUM(images_out),0) AS images_out,
 SUM(first_ms) AS first_ms, COUNT(first_ms) AS samples, histogram(first_ms) AS hist,
 SUM(rate) AS rate, COUNT(rate) AS rates,
@@ -44,6 +52,10 @@ SUM(duration_ms) FILTER (WHERE outcome='success') AS duration_ms,
 MAX(at) FILTER (WHERE outcome='success') AS last_success,
 MAX(at) FILTER (WHERE outcome IN ('upstream','timeout','incomplete')) AS last_error
 """
+
+
+def _hit_rate(counts):
+    return 100 * counts["cached"] / counts["measured_input"] if counts["measured_input"] else None
 
 
 def _combine(parts):
@@ -67,7 +79,11 @@ def _combine(parts):
             break
     for name, n in (("first_ms", "samples"), ("rate", "rates"), ("duration_ms", "success")):
         counts[name] = round(counts[name] / counts[n], 1 if name == "rate" else 0) if counts[n] else None
-    return {**counts, **last, "p95": p95}
+    return {**counts, **last, "p95": p95, "hit_rate": _hit_rate(counts),
+            "non_cached": counts["measured_input"] - counts["cached"],
+            "cost_usd": counts["cost_usd"] if counts["priced_tokens"] else None,
+            "savings_usd": counts["savings_usd"] if counts["priced_tokens"] else None,
+            "priced_tokens": counts["priced_tokens"]}
 
 
 class Reports:
@@ -89,13 +105,14 @@ class Reports:
         size = 0
         for row in db.execute(
             "SELECT model,key_id,node,cast((at+?)/? AS INTEGER)*?-? AS bucket,"
-            + _STATS + sql + " GROUP BY bucket,model,key_id,node",
+            + pricing.PRICE_CLASS + " AS price_class," + _STATS + sql
+            + " GROUP BY bucket,model,key_id,node,price_class",
             [offset, step, step, offset, *params],
         ):
             part = dict(row)
-            group = tuple(part.pop(name) for name in ("model", "key_id", "node", "bucket"))
+            group = tuple(part.pop(name) for name in ("model", "key_id", "node", "bucket", "price_class"))
             part["hist"] = {int(k): v for k, v in json.loads(part["hist"] or "{}").items()}
-            size += 32 + len(part["hist"])
+            size += len(part) + len(part["hist"])
             rows.append((group, part))
         if version is not None and size <= 200000:
             with self._lock:
@@ -134,10 +151,13 @@ class Reports:
             if body.get("remove") is True:
                 db.execute("DELETE FROM prices WHERE model=?", (model,))
             else:
-                prices = [body.get(k) for k in ("input", "output", "cached")]
-                if not all(type(p) in (int, float) and 0 <= p <= 10**6 for p in prices):
+                prices = [body.get(k) for k in pricing.FIELDS]
+                if any(not (type(p) in (int, float) and 0 <= p <= 10**6)
+                       for i, p in enumerate(prices) if i < 3 or p is not None):
                     raise ValueError("价格必须是非负数字。")
-                db.execute("INSERT OR REPLACE INTO prices VALUES(?,?,?,?)", (model, *prices))
+                db.execute("INSERT OR REPLACE INTO prices "
+                           "(model,input,output,cached,write_30m,write_12h) VALUES(?,?,?,?,?,?)",
+                           (model, *prices))
         return {"ok": True}
 
     def query(self, body):
@@ -172,6 +192,8 @@ class Reports:
                     "SELECT DISTINCT model FROM requests WHERE model!='' ORDER BY model LIMIT 500")],
                 keys={r["id"]: r["name"] for r in db.execute("SELECT id,name FROM api_keys")},
                 prices={r["model"]: dict(r) for r in db.execute("SELECT * FROM prices")},
+                standard_prices=pricing.STANDARD, price_date=pricing.AS_OF,
+                short_limit=pricing.SHORT_LIMIT,
             )
             if body.get("logs"):
                 rows = [dict(r) for r in db.execute(
@@ -185,16 +207,22 @@ class Reports:
             versions = dict(db.execute("SELECT day,version FROM report_versions"))
             groups = [{}, {}, {}]
             series = {}
+            days = {}
             parts = []
             for day in range(int(start // 86400), math.ceil(end / 86400)):
                 lo, hi = max(start, day * 86400), min(end, (day+1) * 86400)
                 version = versions.get(day, 0) if hi-lo == 86400 else None
                 for dims, part in self._slice(db, sql, [lo, hi, *params[2:]], step, offset, version):
+                    # Keep cached slices independent of user-editable prices.
+                    part = {**part, **pricing.estimate(dims[0], dims[4], part, result["prices"])}
                     parts.append(part)
                     for idx, name in enumerate(dims[:3]):
                         groups[idx].setdefault(name, []).append(part)
-                    totals = series.setdefault(dims[3], Counter())
-                    for name in ("requests", "tokens", "success"):
+                    bucket = dims[3]
+                    local_day = (bucket + offset) // 86400 * 86400 - offset
+                    days.setdefault(local_day, []).append(part)
+                    totals = series.setdefault(bucket, Counter())
+                    for name in ("requests", "tokens", "success", "cached", "measured_input"):
                         totals[name] += part[name]
             if not parts:
                 empty = dict(db.execute("SELECT " + _STATS + " FROM requests WHERE 0").fetchone())
@@ -205,4 +233,6 @@ class Reports:
                 return sorted(rows, key=lambda r: (-r["tokens"], -r["requests"]))[:500]
             return {**result, "summary": _combine(parts), "by_model": ranked(groups[0]),
                     "by_key": ranked(groups[1]), "by_node": ranked(groups[2]),
-                    "series": [dict(bucket=t, **series[t]) for t in sorted(series)], "step": step}
+                    "daily": [dict(bucket=t, **_combine(days[t])) for t in sorted(days, reverse=True)],
+                    "series": [dict(bucket=t, hit_rate=_hit_rate(series[t]), **series[t])
+                               for t in sorted(series)], "step": step}

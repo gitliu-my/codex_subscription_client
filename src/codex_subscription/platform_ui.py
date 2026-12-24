@@ -186,6 +186,22 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 .filters,#customPeriod{padding:16px 0;justify-content:flex-start;flex-wrap:wrap;gap:9px;border-bottom:1px solid var(--line)}
 .filters select,#customPeriod .field{background:#fff;width:auto;min-width:115px;max-width:210px;height:35px;border:1px solid #ced8df;color:#2b414f;padding:0 9px;font-size:13px;border-radius:5px}
 .table-scroll{width:100%;overflow-x:auto}
+.usage-table :is(th,td):not(:first-child){text-align:right;padding-inline:10px}
+.usage-table :is(th,td):first-child{position:sticky;left:0;background:#fff;box-shadow:1px 0 var(--line);min-width:128px;max-width:185px;white-space:normal;overflow-wrap:anywhere}
+.usage-table time{white-space:nowrap}
+.usage-table th:first-child{background:#f6f8fa}
+.usage-table tr:hover td{background:#f7fafc}
+.usage-table small{display:block;font-size:11px;color:var(--muted);margin-top:3px}
+.usage-table .link-button{text-align:left;overflow-wrap:anywhere;max-width:100%}
+.cache-hit{color:var(--teal);font-weight:600}
+.price-sheet{width:100%;border-collapse:collapse;font-size:13px;text-align:right;font-variant-numeric:tabular-nums}
+.price-sheet :is(td,th){padding:8px 2px;border-bottom:1px solid var(--line)}
+.price-sheet :is(td,th):first-child{text-align:left}
+.price-sheet th{color:var(--muted);font-weight:500}
+.price-mode{display:flex;align-items:center;gap:7px;font-size:14px;margin:18px 0 12px}
+.price-mode input{accent-color:var(--blue)}
+.price-fields label{min-width:0;font-size:13px}
+.price-fields input{display:block;margin-top:5px;width:100%}
 .analytics table{border-collapse:collapse;width:100%;text-align:left;white-space:nowrap;font-size:13px}
 .analytics th,.analytics td{border-bottom:1px solid var(--line);height:55px;padding:8px 14px}
 .analytics th{background:#f6f8fa;color:#61717f;font-size:12px;font-weight:550;height:38px}
@@ -256,6 +272,8 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
  .brand{padding:13px 16px 4px}.app-nav-button .pi{display:none}.auth-profile-wrap{min-width:0}
  .key-actions{justify-content:flex-start}.key-tool{width:36px;height:36px}
  .detail-grid,.limit-fields{gap:12px}.limit-fields input{min-width:0}
+ .usage-table :is(th,td):first-child{min-width:108px;max-width:114px;padding:8px}
+ .usage-table .link-button{max-width:96px}
 }
 '''
 
@@ -268,6 +286,9 @@ const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&
 const int=v=>v==null?'—':Number(v).toLocaleString('en-US');
 const ms=v=>v==null?'—':int(v)+' ms';
 const pct=s=>s?.attempts?(100*s.success/s.attempts).toFixed(1)+'%':'—';
+const hit=v=>v==null?'—':v.toFixed(2)+'%';
+const usd=v=>v==null?'—':(v<0?'−':'')+'$'+Math.abs(v).toFixed(Math.abs(v)>=1?2:6);
+const costLabel=r=>usd(r.cost_usd)+(r.priced_tokens&&r.priced_tokens<r.tokens?' *':'');
 const dateTime=t=>t?new Date(t*1000).toLocaleString('zh-CN',{hour12:false}):'—';
 const stamp=d=>new Date(d.getTime()-d.getTimezoneOffset()*60000).toISOString().slice(0,16);
 const icon=name=>'<svg class="pi" aria-hidden="true"><use href="#i'+name+'"/></svg>';
@@ -429,12 +450,30 @@ function editLimits(key){
  bindWeeklyEditor(key)
 }
 function editPrice(model){
- const prices=report.prices[model]||{};
- modal(model+' · 参考单价','<div class="limit-fields">'+Object.entries({input:'输入',output:'输出',cached:'缓存输入'}).map(([k,n])=>'<label>'+n+'<input class="field" id="price-'+k+'" type="number" step="any" min="0" value="'+(prices[k]??'')+'"></label>').join('')+'</div><p class="hint">美元 / 百万 Token。仅估算所选周期，非订阅账单。全部留空可移除。</p>',async()=>{
-   let body={model};for(const k of ['input','output','cached'])if($('price-'+k).value!=='')body[k]=Number($('price-'+k).value);
-   if(Object.keys(body).length===1)body.remove=true;
+ const custom=Object.hasOwn(report.prices,model)?report.prices[model]:null;
+ const standard=Object.hasOwn(report.standard_prices,model)?report.standard_prices[model]:null;
+ const prices=custom||standard?.short||{};
+ const fields=Object.entries({input:'普通输入',cached:'缓存读取',output:'输出（含推理）',write_30m:'写入 · 30 分钟',write_12h:'写入 · 12 小时'});
+ const reference=standard?
+   '<table class="price-sheet"><thead><tr><th>标准价</th><th>短上下文</th><th>长上下文</th></tr></thead><tbody>'+
+   fields.map(([k,n])=>'<tr><td>'+n+'</td><td>$'+standard.short[k]+'</td><td>$'+standard.long[k]+'</td></tr>').join('')+
+   '</tbody></table><p class="hint">OpenAI Standard · '+report.price_date+' · 单次输入超过 '+int(report.short_limit)+' Token 按长上下文估算。</p>':
+   '<p class="hint">此模型暂无内置标准价。</p>';
+ modal(model+' · 美元 / 百万 Token',reference+
+   '<label class="price-mode"><input id="useCustomPrice" type="checkbox" '+(custom||!standard?'checked':'')+'>自定义单价（所有上下文）</label>'+
+   '<div class="limit-fields price-fields" id="priceFields">'+fields.map(([k,n])=>'<label>'+n+'<input class="field" id="price-'+k+'" type="number" step="any" min="0" max="1000000" value="'+(prices[k]??'')+'" '+(k.startsWith('write')?'placeholder="可选"':'required')+'></label>').join('')+'</div>',async()=>{
+   const body={model,remove:!$('useCustomPrice').checked};
+   if(!body.remove)for(const [k] of fields)if($('price-'+k).value!=='')body[k]=Number($('price-'+k).value);
    await postData('/api/prices',body)
- })
+ });
+ const toggle=()=>{
+   const enabled=$('useCustomPrice').checked;
+   $('priceFields').hidden=!enabled;
+   for(const input of $('priceFields').querySelectorAll('input'))input.disabled=!enabled;
+   $('detailSave').hidden=!enabled&&!custom;
+   $('detailSave').textContent=enabled?'保存':standard?'恢复标准价':'移除单价'
+ };
+ $('useCustomPrice').onchange=toggle;toggle()
 }
 function range(){
  const now=new Date(),end=now.getTime()/1000+1,offset=-now.getTimezoneOffset()*60;
@@ -506,13 +545,14 @@ function renderReport(){
  if(currentPage==='nodes'){root.innerHTML=renderNodes(d);return}
  if(currentPage==='models'){root.innerHTML=renderCatalog(d);return}
  const usage=currentPage==='usage';
+ if(!usage&&metric==='hit_rate')metric='requests';
  let warning=state.api_keys.flatMap(k=>quotaWarnings(k).map(w=>k.name+' · '+w)).join('，');
  const kpis=kpi('请求总量',int(s.requests),'推理 '+int(s.attempts)+' 次 · 限流 '+int(s.limited)+' 次')
    +kpi('Token 用量',int(s.tokens),'输入 '+int(s.input_tokens)+' / 输出 '+int(s.output_tokens))
    +kpi('推理成功率',pct(s),int(s.success)+' 次成功 · '+int(s.attempts-s.success)+' 次失败')
    +kpi('平均首字延迟',ms(s.first_ms),'P95  '+ms(s.p95));
  const chart=section('用量趋势','<div class="trend" id="trend"><canvas role="img" aria-label="按时间统计的用量趋势"></canvas><div class="trend-tip" hidden></div></div>',
-   '<div class="range-switch">'+['requests','tokens'].map((k,i)=>'<button class="'+(metric===k?'chosen':'')+'" data-metric="'+k+'">'+['请求数','Token'][i]+'</button>').join('')+'</div>');
+   '<div class="range-switch">'+(usage?['requests','tokens','hit_rate']:['requests','tokens']).map((k,i)=>'<button class="'+(metric===k?'chosen':'')+'" aria-pressed="'+(metric===k)+'" data-metric="'+k+'">'+['请求数','Token','命中率'][i]+'</button>').join('')+'</div>');
  root.innerHTML=(!usage&&warning?'<div class="platform-alert">'+esc(warning)+'</div>':'')+
  '<div class="kpis">'+kpis+'</div>'+(usage?usageDetail(d):'<div class="live-strip" id="liveStrip"></div>')+chart+
  (usage?usageTables(d):'<div class="rankings">'+ranks(d,'model')+ranks(d,'key_id')+'</div>'+nodeSummary(d));
@@ -536,14 +576,15 @@ function live(){
 
 function drawChart(){
  const box=$('trend'),canvas=box.querySelector('canvas'),tip=box.querySelector('.trend-tip'),{args,step,series}=report;
- const points=[],byTime=new Map(series.map(x=>[x.bucket,x[metric]]));
+ const ratio=metric==='hit_rate',points=[],byTime=new Map(series.map(x=>[x.bucket,x[metric]]));
+ canvas.setAttribute('aria-label',ratio?'输入 Token 缓存命中率趋势':'用量趋势');
  for(let t=Math.floor((args.start+args.offset)/step)*step-args.offset;t<args.end;t+=step){
    const d=new Date(t*1000);
-   points.push({v:byTime.get(t)||0,label:step===3600?String(d.getHours()).padStart(2,'0')+':00':(d.getMonth()+1)+'/'+d.getDate(),time:dateTime(t)})
+   points.push({v:byTime.get(t)??(ratio?null:0),label:step===3600?String(d.getHours()).padStart(2,'0')+':00':(d.getMonth()+1)+'/'+d.getDate(),time:dateTime(t)})
  }
- const max=Math.max(4,...points.map(p=>p.v)),unit=10**Math.max(0,Math.floor(Math.log10(max/4))),top=4*Math.ceil(max/4/unit)*unit;
+ const max=Math.max(4,...points.map(p=>p.v)),unit=10**Math.max(0,Math.floor(Math.log10(max/4))),top=ratio?100:4*Math.ceil(max/4/unit)*unit;
  const color=metric==='requests'?'#256fd5':'#098970';
- if(!series.length)box.insertAdjacentHTML('beforeend',blank('所选时间内暂无请求'));
+ if(!series.length||!points.some(p=>p.v!=null))box.insertAdjacentHTML('beforeend',blank(series.length?'暂无缓存读取明细':'所选时间内暂无请求'));
  function paint(i=-1){
    const w=box.clientWidth,h=box.clientHeight,dpr=window.devicePixelRatio||1;
    if(!w)return;
@@ -554,18 +595,18 @@ function drawChart(){
    for(let j=0;j<5;j++){
      let y=base-(base-12)*j/4;
      c.strokeStyle='#e6ebef';c.beginPath();c.moveTo(left,y);c.lineTo(w-10,y);c.stroke();
-     c.fillStyle='#6b7c89';c.fillText(new Intl.NumberFormat('en',{notation:'compact'}).format(top*j/4),left-9,y+4)
+     c.fillStyle='#6b7c89';c.fillText(new Intl.NumberFormat('en',{notation:'compact'}).format(top*j/4)+(ratio?'%':''),left-9,y+4)
    }
    c.textAlign='center';
    for(let [n,p] of points.entries()){
      const x=left+dx*(n+.5),dy=(base-12)*p.v/top,bw=Math.min(46,dx*.71);
      c.fillStyle=color;c.globalAlpha=i<0||i===n?.95:.46;
-     if(p.v)c.fillRect(x-bw/2,base-Math.max(2,dy),bw,Math.max(2,dy));
+     if(p.v||(ratio&&p.v===0))c.fillRect(x-bw/2,base-Math.max(2,dy),bw,Math.max(2,dy));
      c.fillStyle='#637481';c.globalAlpha=1;
      if(n%Math.ceil(66/dx)===0)c.fillText(p.label,Math.min(x,w-22),h-6)
    }
    if(i>=0){
-     tip.hidden=false;tip.textContent=points[i].time+'\n'+(metric==='requests'?'请求数 ':'Token ')+int(points[i].v);
+     tip.hidden=false;tip.textContent=points[i].time+'\n'+(ratio?'缓存命中率 '+hit(points[i].v):(metric==='requests'?'请求数 ':'Token ')+int(points[i].v));
      tip.style.left=Math.max(0,Math.min(w-tip.offsetWidth,left+dx*(i+1)))+'px'
    }else tip.hidden=true;
    canvas.onpointermove=e=>paint(Math.min(points.length-1,Math.max(0,Math.floor((e.offsetX-left)/dx))));
@@ -585,24 +626,45 @@ function ranks(d,field){
 }
 function usageDetail(d){
  const s=d.summary;
- let amount=0,covered=0;
- for(const r of d.by_model){
-   const p=d.prices[r.name];if(!p)continue;
-   amount+=((r.input_tokens-r.cached)*p.input+r.cached*p.cached+r.output_tokens*p.output)/1e6;
-   covered+=r.tokens
- }
- return '<div class="kpis">'+kpi('缓存输入',int(s.cached),'包含在输入 Token 中')+kpi('推理 Token',int(s.reasoning),'包含在输出 Token 中')+
-   kpi('图片输入 / 生成',int(s.images_in)+' / '+int(s.images_out),int(s.missing)+' 次成功未返回用量')+
-   kpi('参考费用 · 非账单',covered?'$'+amount.toFixed(4):'—',covered?'已定价 '+int(covered)+' / '+int(s.tokens)+' Token':'模型管理中设置单价')+'</div>'
+ const samples='读取明细 '+int(s.read_samples)+' / '+int(s.input_samples)+' 次';
+ const write=s.write_samples?int(s.cache_write):'未提供';
+ const coverage=int(s.priced_tokens)+' / '+int(s.tokens)+' Token 已估价';
+ const saved=s.savings_usd;
+ const notes=['OpenAI 标准价或自定义价 · 非订阅账单'];
+ if(s.write_samples<s.input_samples)notes.push('部分写入量未提供，未标记的写入按普通输入估算');
+ if(s.priced_tokens<s.tokens)notes.push('* 仅包含可估价的用量');
+ if(s.missing)notes.push(int(s.missing)+' 次成功未返回用量');
+ return '<div class="kpis">'+
+   kpi('缓存命中率',hit(s.hit_rate),samples)+
+   kpi('缓存读取',int(s.read_samples?s.cached:null),'缓存写入 '+write)+
+   kpi('参考费用',usd(s.cost_usd),coverage)+
+   kpi(saved<0?'缓存净增加':'缓存净节省',usd(saved==null?null:Math.abs(saved)),'相对全部按普通输入计价')+'</div>'+
+   '<div class="live-strip"><span>未命中输入<strong>'+int(s.read_samples?s.non_cached:null)+'</strong></span>'+
+   '<span>推理 Token<strong>'+int(s.reasoning_samples?s.reasoning:null)+'</strong></span>'+
+   '<span>图片输入 / 生成<strong>'+int(s.images_in)+' / '+int(s.images_out)+'</strong></span>'+
+   '<span class="hint">'+esc(notes.join(' · '))+'</span></div>'
 }
 function usageTables(d){
- function breakdown(rows,field,title){
-   return section(title,table([field==='key_id'?'应用':'模型','请求','成功率','输入','缓存','输出','推理','合计','P95 首字','平均耗时'],rows.map(r=>[
-     r.name?'<button class="link-button" data-field="'+field+'" data-value="'+esc(r.name)+'">'+esc(field==='key_id'?keyName(d,r.name):r.name)+'</button>':'未识别',
-     int(r.requests),pct(r),int(r.input_tokens),int(r.cached),int(r.output_tokens),int(r.reasoning),int(r.tokens),ms(r.p95),ms(r.duration_ms)
-   ])))
+ const cell=(value,detail)=>value+'<small>'+detail+'</small>';
+ const measured=(r,k,count)=>r[count]?int(r[k])+(r[count]<r.input_samples?' †':''):'—';
+ function breakdown(rows,field,title,label){
+   const body=rows.map(r=>{
+     const name=field==='key_id'?keyName(d,r.name):r.name;
+     const heading=field==='day'?'<time>'+stamp(new Date(r.bucket*1000)).slice(0,10)+'</time>':
+       (r.name?'<button class="link-button" data-field="'+field+'" data-value="'+esc(r.name)+'">'+esc(name)+'</button>':'未识别');
+     return [heading,cell(int(r.requests),pct(r)),measured(r,'non_cached','read_samples'),
+       cell(measured(r,'cached','read_samples'),'<span class="cache-hit">'+hit(r.hit_rate)+'</span>'),
+       measured(r,'cache_write','write_samples'),cell(int(r.output_tokens),int(r.reasoning_samples?r.reasoning:null)),
+       int(r.tokens),cell(costLabel(r),usd(r.savings_usd)),cell(ms(r.p95),ms(r.duration_ms))]
+   });
+   const partial=rows.some(r=>[r.read_samples,r.write_samples].some(n=>n>0&&n<r.input_samples));
+   const note=partial?'† 仅统计有明细的请求':'';
+   return section(title,'<div class="usage-table">'+table([label,'请求 / 成功率','未命中输入','读取 / 命中率','写入¹','输出 / 推理²','总 Token','费用 / 净节省','P95 首字 / 平均耗时'],body)+'</div>',
+     '<span class="hint">'+note+'</span>')
  }
- return breakdown(d.by_key,'key_id','按应用')+breakdown(d.by_model,'model','按请求模型')
+ return breakdown(d.daily,'day','每日用量','日期')+
+   '<p class="hint">¹ 写入包含在未命中输入中。² 推理包含在输出中。横线表示无明细或无法估价。</p>'+
+   breakdown(d.by_key,'key_id','按应用','应用')+breakdown(d.by_model,'model','按请求模型','模型')
 }
 function renderLogs(d){
  const rows=d.logs.map(r=>[
@@ -613,7 +675,7 @@ function renderLogs(d){
  '<div class="pager">'+htmlBtn('ChevronLeft','上一页','id="prevLogs" '+(!logPage?'disabled':''))+'第 '+(logPage+1)+' 页'+htmlBtn('ChevronRight','下一页','id="nextLogs" '+(!d.more?'disabled':''))+'</div>')
 }
 function logDetail(r){
- const fields={'请求 ID':r.rid,'时间':dateTime(r.at),'应用':keyName(report,r.key_id),'节点':r.node,'接口':r.route,'流式输出':r.stream?'是':'否','请求模型':r.model,'返回模型':r.actual,'推理深度':r.effort,'结果':resultLabels[r.outcome]+' · HTTP '+r.status,'错误分类':limitNames[r.reason]||r.reason||'—','排队':ms(r.queue_ms),'首字':ms(r.first_ms),'总耗时':ms(r.duration_ms),'输入 Token':int(r.input_tokens),'输出 Token':int(r.output_tokens),'缓存 Token':int(r.cached),'推理 Token':int(r.reasoning),'总用量':int(r.total),'速率':int(r.rate)+' t/s','输入图片':r.images_in,'生成图片':r.images_out};
+ const fields={'请求 ID':r.rid,'时间':dateTime(r.at),'应用':keyName(report,r.key_id),'节点':r.node,'接口':r.route,'流式输出':r.stream?'是':'否','请求模型':r.model,'返回模型':r.actual,'推理深度':r.effort,'结果':resultLabels[r.outcome]+' · HTTP '+r.status,'错误分类':limitNames[r.reason]||r.reason||'—','排队':ms(r.queue_ms),'首字':ms(r.first_ms),'总耗时':ms(r.duration_ms),'输入 Token':int(r.input_tokens),'输出 Token':int(r.output_tokens),'未命中输入':int(r.cached==null||r.input_tokens==null?null:r.input_tokens-r.cached),'缓存读取':int(r.cached),'缓存命中率':hit(r.input_tokens&&r.cached!=null?100*r.cached/r.input_tokens:null),'缓存写入':int(r.cache_write),'写入 · 30 分钟':int(r.write_30m),'写入 · 12 小时':int(r.write_12h),'推理 Token':int(r.reasoning),'总用量':int(r.total),'速率':int(r.rate)+' t/s','输入图片':r.images_in,'生成图片':r.images_out};
  modal('请求详情','<div class="detail-grid">'+Object.entries(fields).map(([k,v])=>'<div><small>'+k+'</small><strong>'+esc(v||v===0?v:'—')+'</strong></div>').join('')+'</div>')
 }
 function renderCatalog(d){
@@ -625,7 +687,7 @@ function renderCatalog(d){
    return ['<div class="table-name">'+esc(m.slug)+(state.config.model===m.slug?' · 默认':'')+'<small>'+esc((m.supported_reasoning_efforts||[]).join(' / '))+'</small></div>',status,
     esc(!m.input_modalities?'未知':m.input_modalities.includes('image')?'图文':'文本')+(caps.includes('image_input')?' · 识图已验证':'')+(caps.includes('image_generation')?' · 生图已验证':''),
     int(r.attempts),pct(r),ms(r.first_ms),ms(r.p95),int(r.rate),dateTime(r.last_success),
-    '<button class="link-button" data-price="'+esc(m.slug)+'">'+(d.prices[m.slug]?'修改单价':'设置单价')+'</button>'+
+    '<button class="link-button" data-price="'+esc(m.slug)+'">'+(Object.hasOwn(d.prices,m.slug)?'自定义价':Object.hasOwn(d.standard_prices,m.slug)?'标准价':'设置单价')+'</button>'+
     '<button class="link-button" data-probe="'+esc(m.slug)+'">验证</button>']
  });
  return section('模型与可用性',table(['模型 / 推理深度','最近状态','输入 / 能力','调用','成功率','平均首字','P95 首字','t/s','最近成功',''],rows),'<button class="button" id="reloadModels">刷新目录</button>')

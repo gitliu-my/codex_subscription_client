@@ -11,6 +11,7 @@ from typing import Any
 ROUTES = ("/v1/responses", "/v1/chat/completions", "/v1/images/generations")
 OUTCOMES = ("success", "invalid", "denied", "limited", "upstream", "timeout",
             "cancelled", "incomplete", "unavailable", "internal")
+WRITE_FIELDS = ("cache_write", "write_30m", "write_12h")
 
 
 def label(value: object) -> str:
@@ -49,6 +50,9 @@ class Observation:
     images_in: int = 0
     images_out: int = 0
     rate: float | None = None
+    cache_write: int | None = None
+    write_30m: int | None = None
+    write_12h: int | None = None
 
     def __post_init__(self) -> None:
         self.start = time.monotonic()
@@ -112,14 +116,32 @@ class Observation:
             self.total = self.input_tokens + self.output_tokens
         inp = usage.get("input_tokens_details")
         out = usage.get("output_tokens_details")
-        if isinstance(inp, dict):
-            self.cached = number(inp.get("cached_tokens"))
+        self._input_details(inp if isinstance(inp, dict) else {})
         if isinstance(out, dict):
             self.reasoning = number(out.get("reasoning_tokens"))
         if self.first_ms is not None and self.output_tokens is not None:
             ms = self.elapsed() - self.first_ms
             if ms > 0:
                 self.rate = round(max(0, self.output_tokens - (self.reasoning or 0)) * 1000 / ms, 2)
+
+    def _input_details(self, details: dict) -> None:
+        self.cached = number(details.get("cached_tokens"))
+        self.cache_write = number(details.get("cache_write_tokens"))
+        self.write_30m = self.write_12h = None
+        split = details.get("cache_write_tokens_details")
+        if isinstance(split, dict):
+            short = number(split.get("ttl_30m_tokens"))
+            long = number(split.get("ttl_12h_tokens"))
+            if short is not None and long is not None and self.cache_write is None:
+                self.cache_write = number(short + long)
+            # A total without a consistent split is reportable, but cannot be priced.
+            if self.cache_write is not None and (short or 0) + (long or 0) == self.cache_write:
+                self.write_30m, self.write_12h = short or 0, long or 0
+        if self.input_tokens is not None:
+            if (self.cached or 0) > self.input_tokens:
+                self.cached = None
+            if (self.cached or 0) + (self.cache_write or 0) > self.input_tokens:
+                self.cache_write = self.write_30m = self.write_12h = None
 
     def finish(self) -> dict:
         self.duration_ms = self.elapsed()
