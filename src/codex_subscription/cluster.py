@@ -67,12 +67,12 @@ class HubServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 64
 
-    def __init__(self, port: int, store: ApiKeyStore, token: str):
+    def __init__(self, port: int, store: ApiKeyStore, token: str, client=None):
         if len(token) < 32:
             raise ValueError("Hub token too short")
         super().__init__(("127.0.0.1", port), HubHandler)
         self.token = token
-        self.meter = Meter(store)
+        self.meter = Meter(store, client)
 
     def server_close(self):
         super().server_close()
@@ -134,8 +134,9 @@ class HubHandler(BaseHTTPRequestHandler):
                 raise ValueError
             if not key.allows(body["model"], body["effort"]):
                 return {"reason": "revoked"}
+            obs.model = label(body["model"])
             reason = meter.admit(key, obs)
-            return {"reason": reason, "limited": obs.limited}
+            return {"reason": reason, "limited": obs.limited, "quota": obs.quota}
         if self.path == "/finish":
             event = body["event"]
             _validate_event(event, node)
@@ -219,6 +220,7 @@ class RemoteMeter:
         data = self._rpc("admit", rid=obs.rid, key_id=key.id, route=obs.route,
                          fingerprint=self._local.fingerprint, model=obs.model, effort=obs.effort)
         obs.admitted = not data["reason"]
+        obs.quota = data.get("quota")
         obs.limited = data.get("limited", False)
         if obs.limited:
             with self._lock:

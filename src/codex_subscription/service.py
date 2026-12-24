@@ -59,7 +59,7 @@ def probe_api(config: dict[str, Any], timeout: float = 0.4) -> ApiServiceStatus:
     if status_code == 200 and isinstance(body, dict) and body.get("status") == "running":
         pid = body.get("pid")
         runtime = {name: body[name] for name in ("active", "waiting", "capacity", "node",
-                   "uptime", "dropped", "healthy") if name in body}
+                   "uptime", "dropped", "healthy", "weekly_budgets") if name in body}
         return ApiServiceStatus("running", pid if isinstance(pid, int) else None, runtime)
 
     error = body.get("error") if isinstance(body, dict) else None

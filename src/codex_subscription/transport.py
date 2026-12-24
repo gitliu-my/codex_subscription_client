@@ -15,6 +15,18 @@ import certifi
 _SYSTEM_GETADDRINFO = socket.getaddrinfo
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def open_direct(request: urllib.request.Request, *, timeout: float) -> Any:
+    """Never forward subscription credentials on an HTTP redirect."""
+    _configure_address_family()
+    https = urllib.request.HTTPSHandler(context=_ssl_context(_ca_file()))
+    return urllib.request.build_opener(_NoRedirect(), https).open(request, timeout=timeout)
+
+
 def urlopen(
     request: str | urllib.request.Request,
     *,

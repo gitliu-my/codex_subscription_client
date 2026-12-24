@@ -12,7 +12,9 @@ from datetime import datetime, timezone
 from typing import Iterator
 
 from .api_keys import ApiKeyRecord, ApiKeyStore, _now, _record
+from .auth import CodexOAuthError
 from .metrics import Observation
+from . import subscription
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS requests (
@@ -88,11 +90,11 @@ def _charge(db, key_id, at, tokens, calls, estimated=0):
 
 def initialize(store: ApiKeyStore) -> None:
     with store._connection() as db:
-        db.executescript(SCHEMA)
+        db.executescript(SCHEMA + subscription.SCHEMA)
 
 
 class Meter:
-    def __init__(self, store: ApiKeyStore) -> None:
+    def __init__(self, store: ApiKeyStore, client=None) -> None:
         initialize(store)
         self.store = store
         self._reader = sqlite3.connect(store.path, check_same_thread=False, isolation_level=None)
@@ -105,6 +107,9 @@ class Meter:
         self._closing = threading.Event()
         self._writer = threading.Thread(target=self._run, name="csub-meter", daemon=True)
         self._writer.start()
+        self.subscription = subscription.Subscription(store, client) if client else None
+        if self.subscription:
+            self.subscription.start()
 
     def lookup(self, fingerprint: str) -> ApiKeyRecord | None:
         with self._lock:
@@ -126,6 +131,14 @@ class Meter:
         if not limits or set(limits) <= {"expires_at", "reserve"}:
             obs.admitted = True
             return ""
+        owner = None
+        if "weekly_points" in limits:
+            if not self.subscription:
+                return "subscription_unavailable"
+            try:
+                owner = self.subscription.owner()
+            except (OSError, ValueError, CodexOAuthError):
+                return "subscription_unavailable"
         with self._transaction() as db:
             now = time.time()
             used = balances(db, key.id, now)
@@ -136,7 +149,13 @@ class Meter:
             # remaining balance, then account actual usage even when it overruns.
             remaining = [limits[k] - used[k] for k in ("tpm", "daily", "monthly", "total")
                          if k in limits]
-            reserved = min(limits.get("reserve", 1024), *remaining) if remaining else 0
+            reserved = 0
+            if remaining or "weekly_points" in limits:
+                reserved = min([limits.get("reserve", 1024), *remaining])
+            if "weekly_points" in limits:
+                reason = subscription.reserve(db, owner, obs, limits, reserved, now)
+                if reason:
+                    return reason
             db.execute("INSERT INTO leases VALUES (?,?,?,?,?,?)",
                        (obs.rid, key.id, now, reserved, obs.node, now))
             _charge(db, key.id, now, reserved, 1)
@@ -192,6 +211,7 @@ class Meter:
                                       and not event["reason"].startswith(("oauth", "backend_"))) else 0
             _charge(db, key_id, lease["at"], (event["total"] or estimate) - reserved,
                     0, estimate)
+            subscription.settle(db, event["rid"], event["total"] or 0, bool(estimate))
         else:
             _charge(db, key_id, event["at"], event["total"] or 0, 1)
 
@@ -233,6 +253,7 @@ class Meter:
         db.execute("DELETE FROM report_versions WHERE day<?", (int(now//86400)-95,))
         for row in db.execute("SELECT * FROM leases WHERE renewed<=?", (now - LEASE_SECONDS,)):
             _charge(db, row["key_id"], row["at"], 0, 0, row["reserved"])
+            subscription.settle(db, row["rid"], 0, True)
         db.execute("DELETE FROM leases WHERE renewed<=?", (now - LEASE_SECONDS,))
         db.execute("DELETE FROM spend WHERE period LIKE 'm%' AND period < ?",
                    (periods(now - 3600)["rpm"],))
@@ -256,6 +277,8 @@ class Meter:
 
     def close(self) -> None:
         self._closing.set()
+        if self.subscription:
+            self.subscription.close()
         self._writer.join(6)
         with self._lock:
             self._reader.close()

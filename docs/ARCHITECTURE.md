@@ -24,6 +24,11 @@ CLI / browser dashboard / Python caller
   concurrency and retains reserved tokens as estimates.
 - `reports.py`: dashboard-only snapshot queries, hourly/daily series and versioned full-day
   cache. Histograms are merged across intervals for P95, never averaged.
+- `subscription.py`: read-only allowance polling and local budget policy. Keep just the
+  account fingerprint, window timings, used percentages and local cycle ID. The API or Hub
+  owns the background poller; requests use the cached window without an upstream lookup.
+  Holds pin the rate and cycle alongside the normal lease in one SQLite transaction.
+  Weekly units are integer micro-points. Unavailable snapshots fail closed for opted-in keys.
 - `cluster.py`: optional authenticated loopback coordinator, remote worker adapter,
   node heartbeat and drain. External routing stays with the existing HTTP health checker.
 - `platform_ui.py`: inlined, offline management views and Lucide icons with license notices.
@@ -48,7 +53,7 @@ CLI / browser dashboard / Python caller
 - `ui.py`: responsive API Console and API Keys views, per-key permission editor, multimodal
   direct/API test workbench, usage metrics, API process management, and dashboard session
   protection.
-- `cli.py`: the `csub` entry point with `login`, `status`, `models`, `config`, `keys`, `ask`,
+- `cli.py`: the `csub` entry point with `login`, `status`, `subscription`, `models`, `config`, `keys`, `ask`,
   `serve`, and `ui` commands.
 
 The reusable library is under `src/codex_subscription`. PyInstaller entry points under

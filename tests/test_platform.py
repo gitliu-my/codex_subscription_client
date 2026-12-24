@@ -8,7 +8,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from codex_subscription.api_keys import ApiKeyStore, MemorySecretStore
 from codex_subscription.client import CodexBackendError, CodexSubscriptionClient
@@ -17,6 +17,7 @@ from codex_subscription.meter import Meter, balances, periods
 from codex_subscription.metrics import Observation, ROUTES
 from codex_subscription.reports import Reports
 from codex_subscription.server import SubscriptionApiHandler, SubscriptionApiServer
+from codex_subscription.subscription import Subscription
 from codex_subscription.ui import DashboardController, DashboardServer
 
 
@@ -303,7 +304,8 @@ class PlatformTests(unittest.TestCase):
         with patch("codex_subscription.ui.probe_api") as probe:
             probe.return_value.runtime = {}
             self.assertNotIn("api_key", ctrl.state()["config"])
-        for path in ("reports", "keys/limits", "nodes", "prices", "verify"):
+        for path in ("reports", "keys/limits", "nodes", "prices", "verify",
+                     "subscription/sync", "subscription/policy"):
             conn = http.client.HTTPConnection("127.0.0.1", dash.server_port)
             try:
                 conn.request("POST", "/api/" + path, "{}")
@@ -317,6 +319,59 @@ class PlatformTests(unittest.TestCase):
         nodes = [self.api(RemoteMeter(hub.server_port, name, token)) for name in ("main", "backup")]
         eventually(lambda: all(n.meter.healthy() for n in nodes))
         return hub, *nodes
+
+    def weekly(self, meter):
+        self.keys.set_limits(self.key.id, {"weekly_points": 3, "reserve": 1})
+        client = Mock()
+        client.auth.status.return_value.account_id = "test"
+        meter.subscription = sub = Subscription(self.keys, client)
+        sub.configure({"floor": 0, "rates": {"demo": 100000, "*": 1000000}})
+        sub.record(sub.owner(), {"rate_limit": {"secondary_window": {
+            "limit_window_seconds": 604800, "used_percent": 2, "reset_at": int(time.time())+3600,
+        }}}, time.time())
+        return sub
+
+    def test_weekly_stream_and_http_limits(self):
+        api = self.api(Meter(self.keys))
+        self.keys.set_limits(self.key.id, {"weekly_points": 3})
+        self.assertEqual(self.post(api)[0], 503)
+        sub = self.weekly(api.meter)
+        self.assertEqual(self.post(api, {"input": "hello", "stream": True})[0], 200)
+        body = {"messages": [{"role": "user", "content": "hello"}]}
+        self.assertEqual(self.post(api, body, ROUTES[1])[0], 200)
+        eventually(lambda: sub.view()["usage"][self.key.id]["spent"] == 3.2)
+        with patch.object(CodexSubscriptionClient, "_stream_authenticated") as upstream:
+            for path, payload in zip(ROUTES, ({"input": "hello"}, body, {"prompt": "hello"})):
+                status, raw, _ = self.post(api, payload, path)
+                self.assertEqual(status, 429)
+                error = json.loads(raw)["error"]
+                self.assertEqual(error["code"], "weekly_points")
+                self.assertEqual(error["remaining_points"], 0)
+                self.assertEqual(error["resets_at"], sub.view()["resets"])
+            upstream.assert_not_called()
+        self.assertEqual(sub.view()["usage"][self.key.id]["spent"], 3.2)
+
+    def test_dashboard_blocks_weekly_settings_on_old_api(self):
+        ctrl = DashboardController(self.root / "settings.json", self.keys)
+        body = {"id": self.key.id, "limits": {"weekly_points": 5000, "daily": 1000}}
+        with patch("codex_subscription.ui.probe_api") as probe:
+            probe.return_value.state = "running"
+            probe.return_value.runtime = {}
+            with self.assertRaises(ValueError):
+                ctrl.set_key_limits(body)
+            self.assertEqual(self.keys.get(self.key.id).limits, {})
+            probe.return_value.runtime = {"weekly_budgets": True}
+            self.assertEqual(ctrl.set_key_limits(body)["limits"], body["limits"])
+
+    def test_weekly_shared_hub_accounts_for_model_weight(self):
+        hub, a, b = self.cluster()
+        sub = self.weekly(hub.meter)
+        self.assertEqual(self.post(a)[0], 200)
+        self.assertEqual(self.post(b)[0], 200)
+        eventually(lambda: sub.view()["usage"][self.key.id]["spent"] == 3.2)
+        status, raw, _ = self.post(a)
+        self.assertEqual(status, 429)
+        self.assertEqual(json.loads(raw)["error"]["code"], "weekly_points")
 
     def test_shared_allowance_primary_to_backup_and_hub_outage(self):
         hub, a, b = self.cluster()

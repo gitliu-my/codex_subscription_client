@@ -19,6 +19,7 @@ from typing import Any, Callable, Iterator
 
 from .api_keys import ApiKeyStore
 from .reports import Reports
+from .subscription import Subscription
 from . import platform_ui
 from .auth import CodexOAuth, CodexOAuthError
 from .client import (
@@ -48,6 +49,7 @@ class DashboardController:
         self.api_keys = api_keys or ApiKeyStore()
         self.api_keys.ensure_legacy_key(self.config["api_key"])
         self.reports = Reports(self.api_keys)
+        self.subscription = Subscription(self.api_keys, self._client())
         self._local = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
     def state(self) -> dict[str, Any]:
@@ -85,6 +87,7 @@ class DashboardController:
             "config": {k: v for k, v in self.config.items() if k != "api_key"},
             "api_keys": self.api_keys.list_public(),
             "balances": self.reports.limits(),
+            "subscription": self.subscription.view(),
             "reasoning_efforts": list(REASONING_EFFORTS),
         }
 
@@ -177,6 +180,14 @@ class DashboardController:
             str(value.get("id") or ""), value.get("permissions")
         )
         return {"key": record.public()}
+
+    def set_key_limits(self, body):
+        limits = body.get("limits")
+        if isinstance(limits, dict) and "weekly_points" in limits:
+            status = probe_api(self.config)
+            if status.state == "running" and not (status.runtime or {}).get("weekly_budgets"):
+                raise ValueError("当前 API 不支持周预算，请先更新并重启服务。")
+        return self.api_keys.set_limits(str(body.get("id") or ""), limits).public()
 
     def delete_api_key(self, value: dict[str, Any]) -> dict[str, bool]:
         self.api_keys.delete(str(value.get("id") or ""))
@@ -619,10 +630,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             "/api/keys/rename": lambda: self.server.controller.rename_api_key(body),
             "/api/keys/enabled": lambda: self.server.controller.set_api_key_enabled(body),
             "/api/keys/permissions": lambda: self.server.controller.set_api_key_permissions(body),
-            "/api/keys/limits": lambda: self.server.controller.api_keys.set_limits(
-                str(body.get("id") or ""), body.get("limits")
-            ).public(),
+            "/api/keys/limits": lambda: self.server.controller.set_key_limits(body),
             "/api/reports": lambda: self.server.controller.reports.query(body),
+            "/api/subscription/sync": self.server.controller.subscription.sync,
+            "/api/subscription/policy": lambda: self.server.controller.subscription.configure(body),
             "/api/prices": lambda: self.server.controller.reports.price(body),
             "/api/verify": lambda: self.server.controller.verify(body),
             "/api/nodes": lambda: self.server.controller.reports.drain(body),
@@ -1277,7 +1288,7 @@ body{background:#fff;color:var(--ink)}
   </div>
 </div></header>
 <main class="page">
-<div id="notice" class="notice">正在读取本地状态...</div>
+<div id="notice" class="notice hidden" role="status"></div>
 ''' + platform_ui.PAGES + r'''
 <section id="serviceView" class="app-view" hidden>
 <div class="service-console">
@@ -1339,7 +1350,7 @@ function setOptions(select,values,preferred){select.replaceChildren(...values.ma
 function render(value){const initial=!state;state=value;const auth=value.auth,server=value.server,c=value.config,profile=auth.profile||{};const labels={running:'API 运行中',stopped:'API 已停止',key_mismatch:'API Key 不匹配',port_in_use:'端口被占用'};const statusLabel=labels[server.status]||'API 状态未知',authActive=auth.logged_in&&!auth.expired,displayName=profile.display_name||'ChatGPT';$('authDisplayName').textContent=displayName;$('authText').textContent=auth.logged_in?(auth.expired?'已过期':'已登录'):'未登录';$('authProfileBtn').disabled=!auth.logged_in;$('authProfileBtn').setAttribute('aria-label',auth.logged_in?`${displayName}，查看账号详情`:'未登录 ChatGPT');$('profileDisplayName').textContent=displayName;$('profileEmail').textContent=profile.email||'未提供';$('profilePlan').textContent=profile.plan_type||'未提供';$('profileAccountId').textContent=profile.account_id||'未提供';if(!auth.logged_in)setAuthProfileOpen(false);$('authToggleBtn').textContent=authActive?'退出':auth.expired?'重新登录':'登录';$('serverDot').className=server.running?'dot on':'dot';$('servicePageDot').className=server.running?'dot on':'dot';$('serverLabel').textContent=statusLabel;$('servicePageStatus').textContent=statusLabel;$('serverToggleBtn').textContent=server.running?'停止':'启动';$('serverToggleBtn').className=server.running?'button danger':'button primary';$('serverToggleBtn').disabled=!server.running&&(server.status!=='stopped'||!auth.logged_in);$('applyConfigBtn').textContent=server.running?'应用并重启':'应用配置';if(!formInitialized){setOptions($('model'),[c.model],c.model);$('port').value=c.port;$('maxConcurrency').value=c.max_concurrency||10;setEffortOptions('model','effort',c.reasoning_effort);setOptions($('testModel'),[c.model],c.model);setEffortOptions('testModel','testEffort',c.reasoning_effort);formInitialized=true}renderKeys(value.api_keys||[]);syncEndpoint();syncTestMode();live();if(initial)reload()}
 function compactButton(label,action,danger=false){
  const button=document.createElement('button');button.className='key-tool'+(danger?' danger':'');button.type='button';
- button.title=label;button.setAttribute('aria-label',label);
+ button.title=label==='配额'?'配额与周预算':label==='权限'?'模型与推理权限':label;button.setAttribute('aria-label',label);
  button.innerHTML=icon({'查看':'Eye','权限':'Shield','配额':'SlidersHorizontal','重命名':'Pencil','删除':'Trash2','启用':'Play','禁用':'Pause'}[label]);
  button.onclick=action;return button
 }

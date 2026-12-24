@@ -4,6 +4,14 @@ All notable changes are documented here.
 
 ## Unreleased
 
+## 0.11.0 - 2026-12-24
+
+- Add a subscription dashboard and `csub subscription [--sync]` with weekly and optional
+  five-hour usage windows, configurable model conversion rates and a personal reserve.
+- Add opt-in per-key `weekly_points` budgets, tied to the synced weekly window. Preserve
+  admission-time rates and cycles across streaming, retries and shared hub settlement.
+  Existing keys stay unlimited by default. Restart API, workers and hub before using this feature.
+
 ## 0.10.0 - 2026-12-23
 
 - Add `csub --version` for verifying the actual executable after an upgrade.

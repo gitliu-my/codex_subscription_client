@@ -56,6 +56,7 @@ class Observation:
         self.admitted = False
         self.limited = False
         self.started = False
+        self.quota = None
 
     def elapsed(self) -> int:
         return round((time.monotonic() - self.start) * 1000)

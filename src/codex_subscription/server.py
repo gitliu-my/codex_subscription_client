@@ -230,7 +230,7 @@ class SubscriptionApiServer(ThreadingHTTPServer):
         self.max_concurrency = effective_max_concurrency
         self.queue_timeout_seconds = queue_timeout_seconds
         self.request_slots = threading.BoundedSemaphore(effective_max_concurrency)
-        self.meter = meter or (Meter(api_keys) if api_keys else None)
+        self.meter = meter or (Meter(api_keys, client) if api_keys else None)
         self.node = getattr(self.meter, "node", "local")
         self._started = time.monotonic()
         self._lock = threading.Lock()
@@ -274,7 +274,8 @@ class SubscriptionApiHandler(BaseHTTPRequestHandler):
         if not self._authorized():
             return
         if self.path == "/__csub/status":
-            self._json(200, {"status": "running", "pid": os.getpid(), **self.server.snapshot()})
+            self._json(200, {"status": "running", "pid": os.getpid(),
+                             "weekly_budgets": True, **self.server.snapshot()})
             return
         if self.path == "/v1/models":
             self._call(
@@ -466,6 +467,16 @@ class SubscriptionApiHandler(BaseHTTPRequestHandler):
                 return False
             if limit:
                 self.trace.reason = limit
+                if limit == "subscription_unavailable":
+                    self._error(503, "Weekly subscription window unavailable")
+                    return False
+                if self.trace.quota:
+                    self._json(429, {"error": {
+                        "type": "rate_limit_error", "code": limit,
+                        "message": f"Subscription quota reached: {limit}",
+                        **self.trace.quota,
+                    }})
+                    return False
                 self._error(403 if limit in ("expired", "revoked") else 429,
                             f"API key limit reached: {limit}")
                 return False
@@ -664,9 +675,10 @@ def serve(
     )
     api_keys = ApiKeyStore()
     api_keys.ensure_legacy_key(effective_api_key)
+    client = client or CodexSubscriptionClient()
     server = SubscriptionApiServer(
         (host, port),
-        client or CodexSubscriptionClient(),
+        client,
         api_key=effective_api_key,
         api_keys=api_keys,
         max_concurrency=max_concurrency,

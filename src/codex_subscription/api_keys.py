@@ -405,7 +405,7 @@ class ApiKeyStore:
         if record.is_system:
             raise ValueError("默认兼容 Key 不可配置配额。")
         allowed = {"rpm", "tpm", "concurrency", "daily", "monthly", "total",
-                   "expires_at", "reserve"}
+                   "expires_at", "reserve", "weekly_points"}
         if not isinstance(limits, dict) or not limits.keys() <= allowed:
             raise ValueError("配额字段无效。")
         for name, value in limits.items():
@@ -413,6 +413,8 @@ class ApiKeyStore:
                 raise ValueError(f"{name} 必须是正整数。")
             if name == "expires_at" and value > 253402300799:
                 raise ValueError("过期时间无效。")
+            if name == "weekly_points" and value > 10**8:
+                raise ValueError("周预算不能超过 1 亿积分。")
         with self._connection() as connection:
             connection.execute(
                 "UPDATE api_keys SET limits_json=?, updated_at=? WHERE id=?",

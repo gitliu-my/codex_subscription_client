@@ -78,6 +78,7 @@ SOFTWARE.
   <button class="app-nav-button" data-app-view="overview" aria-controls="analyticsView" onclick="showAppView('overview')"><svg class="pi" aria-hidden="true"><use href="#iPanelsTopLeft"></use></svg>概览</button>
   <button class="app-nav-button" data-app-view="usage" aria-controls="analyticsView" onclick="showAppView('usage')"><svg class="pi" aria-hidden="true"><use href="#iChartNoAxesCombined"></use></svg>用量统计</button>
   <button class="app-nav-button" data-app-view="logs" aria-controls="analyticsView" onclick="showAppView('logs')"><svg class="pi" aria-hidden="true"><use href="#iScrollText"></use></svg>请求日志</button>
+  <button class="app-nav-button" data-app-view="subscription" aria-controls="analyticsView" onclick="showAppView('subscription')"><svg class="pi" aria-hidden="true"><use href="#iCalendarDays"></use></svg>订阅中心</button>
   <button class="app-nav-button" data-app-view="keys" aria-controls="keysView" onclick="showAppView('keys')"><svg class="pi" aria-hidden="true"><use href="#iKeyRound"></use></svg>API Keys</button>
   <button class="app-nav-button" data-app-view="models" aria-controls="analyticsView" onclick="showAppView('models')"><svg class="pi" aria-hidden="true"><use href="#iBoxes"></use></svg>模型管理</button>
   <button class="app-nav-button" data-app-view="console" aria-controls="consoleView" onclick="showAppView('console')"><svg class="pi" aria-hidden="true"><use href="#iSquareTerminal"></use></svg>API 调试台</button>
@@ -138,7 +139,7 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 .topbar{background:var(--top);border:0}.topbar-inner{overflow-y:auto}
 .app-nav{padding:10px 16px;gap:4px}.app-nav-button{display:flex;align-items:center;gap:13px;font-weight:500;padding:0 15px;min-height:43px;color:#b8c2ca;border:0;border-radius:6px}
 .app-nav-button.active,.app-nav-button:hover{border:0;background:#29343f;color:#fff}.app-nav-button.active .pi{color:#66ddb8}
-.app-nav-button:nth-child(4),.app-nav-button:nth-child(7){margin-top:19px}
+.app-nav-button:nth-child(4),.app-nav-button:nth-child(8){margin-top:19px}
 .sidebar-card{background:transparent;border-width:0 0 1px;border-color:#34404a;border-radius:0;padding:11px 6px}
 .sidebar-card:last-child{border:0}.sidebar-stack{padding:8px 18px 18px}.sidebar-card+.sidebar-card{margin:0}
 .service-page-head,.lab-head,.key-head{min-height:82px}.service-page-head h2,.lab-title h2,.key-title h2{font-size:21px}
@@ -193,7 +194,28 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 .table-name small{display:block;margin-top:3px}.pager{display:flex;justify-content:flex-end;align-items:center;gap:12px;margin-top:15px}
 .platform-dialog{width:min(560px,94vw);background:white;color:var(--ink);max-height:90vh;padding:0;border-radius:8px}
 .platform-dialog .dialog-head{padding:18px 22px}.platform-dialog .dialog-body{padding:20px 22px}.platform-dialog .dialog-actions{padding:16px 22px}
-.detail-grid,.limit-fields{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.platform-dialog[open]{display:flex;flex-direction:column;overflow:hidden;max-height:90dvh}
+.platform-dialog #detailForm{display:flex;flex-direction:column;min-height:0}
+.platform-dialog .dialog-body{min-height:0;overflow-y:auto;overscroll-behavior:contain}
+.platform-dialog .dialog-head,.platform-dialog .dialog-actions{flex:none}
+.detail-grid,.limit-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.budget-fields{border-bottom:1px solid var(--line);padding-bottom:17px;margin:0 0 16px}
+.budget-fields .field-label{margin:0}
+.budget-fields .range-switch{flex-wrap:wrap;margin:9px 0}
+.budget-fields .range-switch button{padding:6px 9px;flex:1}
+.budget-custom{display:flex;gap:10px;align-items:center;margin:10px 0}
+.budget-custom input{max-width:160px}
+.rate-inputs{display:grid;grid-template-columns:minmax(0,1fr) minmax(100px,.8fr) 36px;align-items:center;gap:8px;margin:9px 0}
+.rate-inputs input{min-width:0}
+.pool-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr));gap:26px 40px}
+.pool-grid strong{font-size:29px;font-weight:600;display:block;margin:6px 0}
+.pool-meter{height:8px;position:relative;background:#eaf0f2;margin:12px 0 10px;border-radius:3px;overflow:hidden}
+.pool-meter i{display:block;height:100%;background:var(--teal)}.pool-meter .low{background:#c87920}
+.pool-meter b{position:absolute;width:2px;background:#263648;top:0;bottom:0}
+.budget-used{min-width:132px;display:flex;align-items:center;gap:10px;font-variant-numeric:tabular-nums}
+.budget-used .pool-meter{width:90px;height:6px}.budget-used i{background:var(--blue)}
+.pool-grid .p-row{font-size:14px;color:#425563}
+.platform-head .p-tools small{font-size:12px;color:var(--muted)}
 .detail-grid strong{display:block;margin-top:4px;font-weight:550;word-break:break-all}.limit-fields .field-label{display:block;margin:0 0 5px;font-size:13px}.limit-fields small{display:block;margin-top:6px}
 #reportError,.platform-alert{padding:11px 15px;border-radius:5px;margin:16px 0;background:#fff5e7;color:#94540e;font-size:13px}
 @media(min-width:1181px){.key-columns,.key-row{grid-template-columns:minmax(150px,1.15fr) minmax(145px,1fr) minmax(115px,.85fr) 74px 210px}}
@@ -205,6 +227,24 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
   .app-nav-button,.app-nav-button:nth-child(n){margin:0;flex:none;min-height:36px;padding:0 12px;gap:6px;font-size:13px}.p-title h3{font-size:15px}
 }
 @media(max-width:740px){
+ .platform-head .p-tools small{display:none}.pool-grid strong{font-size:24px}
+ .app-shares thead{display:none}
+ .app-shares table,.app-shares tbody{display:block}
+ .app-shares tr{display:grid;grid-template-columns:1fr 1fr auto;align-items:center;gap:7px;padding:14px 0;border-bottom:1px solid var(--line)}
+ .app-shares td{border:0;display:block;padding:0;height:auto;white-space:normal;overflow-wrap:anywhere}
+ .app-shares td:first-child{grid-column:1/3;grid-row:1;font-size:14px}
+ .app-shares td:nth-child(7){grid-column:3;grid-row:1;justify-self:end}
+ .app-shares td:nth-child(2){grid-column:1;grid-row:2}
+ .app-shares td:nth-child(3){display:none}
+ .app-shares td:nth-child(4){grid-column:1/3;grid-row:3}
+ .app-shares td:nth-child(5){grid-column:2/4;grid-row:2;text-align:right;color:var(--muted)}
+ .app-shares td:nth-child(5)::before{content:"剩余积分 "}
+ .app-shares td:nth-child(6){grid-column:3;grid-row:3;text-align:right}
+ .rate-table th,.rate-table td{padding:8px 4px;white-space:normal;overflow-wrap:anywhere}
+ .rate-table td:nth-child(2){white-space:nowrap}
+ .rate-table th:first-child{width:42%}
+ .budget-fields .range-switch{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
+ .platform-dialog .dialog-body{padding:14px}.platform-dialog .dialog-actions{padding:12px 14px}
  .analytics{--gutter:16px}.kpis{grid-template-columns:1fr 1fr;gap:18px 0;padding:20px 0}.kpi:nth-child(odd){padding:0 8px 0 0;border:0}
  .kpi strong{font-size:23px}.kpi small{font-size:11px}.platform-head{min-height:60px;gap:6px;padding:12px 16px;flex-wrap:wrap}
  .platform-head h2{font-size:18px}.p-tools{gap:6px}.range-switch button{font-size:12px;padding:6px 8px}
@@ -221,7 +261,7 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 
 SCRIPT = r'''
 let currentPage='overview',period='24',metric='requests',logPage=0,report=null,queryId=0,filtersPending={},trendObserver=null;
-const captions={overview:'概览',usage:'用量统计',logs:'请求日志',models:'模型管理',nodes:'服务节点'};
+const captions={overview:'概览',usage:'用量统计',logs:'请求日志',subscription:'订阅中心',models:'模型管理',nodes:'服务节点'};
 const resultLabels={success:'成功',cancelled:'客户端取消',incomplete:'响应不完整',invalid:'参数错误',denied:'拒绝',limited:'限流',timeout:'超时',upstream:'上游失败',internal:'内部错误',unavailable:'服务不可用'};
 const limitNames={daily:'每日 Token',monthly:'每月 Token',total:'累计 Token',rpm:'每分钟请求数',tpm:'每分钟 Token',concurrency:'最大并发',reserve:'单次预留 Token',expires_at:'过期时间'};
 const esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -251,9 +291,128 @@ function modal(title,html,save){
  };$('detailDialog').showModal()
 }
 const postData=(url,body)=>request(url,{method:'POST',body:JSON.stringify(body)});
+const weeklyUsed=k=>state.subscription.usage[k.id]?.spent||0;
+const plus=n=>Number((n/10000).toFixed(4))+' Plus';
+const pts=n=>n>0&&n<.001?'<0.001':int(n);
+const presets=[0,2500,5000,10000,20000,-1];
+function weeklyEditor(key){
+ const saved=key.limits.weekly_points||0;
+ return '<div class="budget-fields"><label class="field-label" id="weekLabel">每周预算 · 跟随订阅</label>'+
+  '<div class="range-switch" id="weekChoices" role="group" aria-labelledby="weekLabel">'+
+  presets.map(p=>'<button type="button" data-points="'+p+'">'+(p===0?'不限':p<0?'自定义':plus(p))+'</button>').join('')+
+  '</div><label id="customBudget" class="budget-custom"><input class="field" id="weekInput" type="number" step="1" min="1" max="100000000" value="'+(saved||10000)+'">积分 / 周</label>'+
+  '<div id="weeklyHint" class="hint"></div></div>'
+}
+function budgetValue(){
+ const selected=Number($('weekChoices').querySelector('.chosen').dataset.points);
+ return selected<0?Number($('weekInput').value):selected
+}
+function bindWeeklyEditor(key){
+ const sub=state.subscription,used=weeklyUsed(key),saved=key.limits.weekly_points||0;
+ const update=()=>{
+   const n=budgetValue();
+   $('weeklyHint').textContent=n?plus(n)+' · '+int(n)+' 积分，已用 '+pts(used)+' · '+(sub.stale?'等待同步，暂不放行':dateTime(sub.resets)+' 重置'):'不受周预算和个人预留限制'
+ };
+ function select(p){
+   for(const btn of $('weekChoices').children){
+     const selected=+btn.dataset.points===p;
+     btn.classList.toggle('chosen',selected);btn.setAttribute('aria-pressed',String(selected))
+   }
+   $('customBudget').hidden=$('weekInput').disabled=p!==-1;
+   $('weekInput').required=p===-1;update()
+ }
+ $('weekChoices').onclick=e=>{const btn=e.target.closest('button');if(btn)select(+btn.dataset.points)};
+ $('weekInput').oninput=update;
+ select(presets.includes(saved)?saved:-1)
+}
+function poolBar(n,floor=0,bad=false){
+ return '<div class="pool-meter" aria-hidden="true"><i class="'+(bad?'low':'')+'" style="width:'+Math.max(0,Math.min(n,100))+'%"></i>'+
+  (floor?'<b style="left:'+floor+'%"></b>':'')+'</div>'
+}
+function renderSubscription(){
+ if(currentPage!=='subscription'||!state)return;
+ const s=state.subscription,root=$('reportContent');
+ if(state.scope==='worker'){
+   root.innerHTML=blank('订阅周预算由中心节点统一管理');$('reloadReport').disabled=true;return
+ }
+ const keys=state.api_keys.filter(k=>!k.is_system);
+ const limited=keys.filter(k=>k.limits.weekly_points);
+ const allocated=limited.reduce((sum,k)=>sum+k.limits.weekly_points,0);
+ const spent=limited.reduce((sum,k)=>sum+weeklyUsed(k),0);
+ const remaining=limited.reduce((sum,k)=>sum+Math.max(0,k.limits.weekly_points-weeklyUsed(k)),0);
+ function windowInfo(title,used,reset,floor=0){
+   const left=used==null?null:100-used,stale=s.stale||reset<=Date.now()/1000;
+   return '<div><div class="p-row">'+title+pill(!reset?'未同步':stale?'已过期':left<=floor?'已保护':'已同步',stale?'idle':left<=floor?'warn':'')+'</div>'+
+    '<strong>'+(left==null?'—':int(left)+'%')+'</strong>'+poolBar(left||0,floor,left<=floor)+
+    '<small class="hint">'+(reset?dateTime(reset)+' 重置':'暂无窗口数据')+(floor?' · 预留 '+floor+'%':'')+'</small></div>'
+ }
+ const status=state.auth.profile?.plan_type||'ChatGPT';
+ const current='<div class="pool-grid">'+windowInfo('官方周剩余',s.used,s.resets,s.floor)+
+   (s.short_resets?windowInfo('官方 5 小时剩余',s.short_used,s.short_resets):'')+
+   '<div><div class="p-row">应用周预算'+pill(limited.length+' 个受限应用','idle')+'</div><strong>'+int(allocated)+' 积分</strong>'+
+   poolBar(allocated?spent/allocated*100:0,0,allocated&&spent>=allocated)+
+   '<small class="hint">已用 '+esc(pts(spent))+' · 剩余 '+esc(pts(remaining))+' · 已分配 '+plus(allocated)+'</small></div></div>';
+ const outdated=state.server.running&&!state.server.runtime.weekly_budgets;
+ const warning=outdated?'当前后台 API 不执行周预算，请更新并重启服务。':!state.auth.logged_in?'尚未登录订阅账号':s.stale?'订阅窗口尚未同步或已过期，周预算 Key 暂停新请求。':100-s.used<=s.floor?'已达到个人预留，周预算 Key 暂停新请求。':s.short_used===100&&s.short_resets>Date.now()/1000?'5 小时额度已用完，周预算 Key 暂停新请求。':'';
+ const sync='<span class="hint">'+(s.synced?'最近同步 '+dateTime(s.synced):'未同步')+'</span>'+
+  '<button id="syncUsage" class="text-action" '+(!state.auth.logged_in||syncing?'disabled':'')+'>'+icon('RefreshCw')+(syncing?'同步中':'同步额度')+'</button>';
+ const rows=keys.map(k=>{
+  const cap=k.limits.weekly_points,used=weeklyUsed(k),ratio=cap?used/cap*100:0,estimate=s.usage[k.id]?.estimated;
+  return [esc(k.name),cap?plus(cap):'不限',cap?int(cap):'—',
+   cap?'<div class="budget-used">'+poolBar(ratio,0,ratio>=80)+esc(pts(used))+'</div>'+(estimate?'<small class="warn">含估计 '+esc(pts(estimate))+'</small>':''):'—',
+   cap?esc(pts(Math.max(0,cap-used))):'—',
+   !k.enabled?pill('已禁用','idle'):k.limits.expires_at<=Date.now()/1000?pill('已过期','bad'):!cap?pill('不限','idle'):ratio>=100?pill('已用尽','bad'):warning?pill('已暂停','warn'):pill(int(ratio)+'%',ratio>=80?'warn':''),
+   '<button class="text-action" data-budget="'+esc(k.id)+'">'+icon('SlidersHorizontal')+'配额</button>']
+ });
+ const rates=Object.entries(s.rates).map(([m,n])=>[m==='*'?'其他模型':esc(m),int(n),int(1e10/n)]);
+ root.innerHTML=(warning?'<div class="platform-alert">'+esc(warning)+'</div>':'')+
+  section('订阅额度 · '+status,current,'<div class="p-tools">'+sync+'</div>')+
+  section('应用分配',keys.length?'<div class="app-shares">'+table(['应用','周额度','预算积分','已用积分','剩余积分','状态','操作'],rows)+'</div>':blank('暂无应用 Key'),
+   '<button class="text-action" data-goto="keys">API Keys '+icon('ArrowUpRight')+'</button>')+
+  section('模型折算','<div class="rate-table">'+table(['模型','每份预算的 Token 数','每百万 Token 积分'],rates)+'</div>'+
+  '<p class="hint">1 Plus = 10,000 本地积分 · 折算基于请求模型与总 Token，不代表官方订阅容量。个人预留仅作用于设置了周预算的 Key。</p>',
+  '<button class="text-action" id="editSubscription">'+icon('Settings2')+'折算与预留</button>')
+}
+let syncing=false,subscriptionAttempted=false;
+async function syncSubscription(){
+ if(syncing||state?.scope==='worker')return;
+ syncing=true;renderSubscription();
+ try{await postData('/api/subscription/sync',{});await refresh(true);notice('订阅额度已同步','success')}
+ catch(e){notice(e.message,'error')}
+ finally{syncing=false;renderSubscription()}
+}
+function editPolicy(){
+ const s=state.subscription;
+ function rate(model='',n=''){
+   return '<div class="rate-inputs">'+(model==='*'?'<span>其他模型</span>':'<input class="field" list="subModels" required placeholder="模型 ID" aria-label="模型 ID" value="'+esc(model)+'">')+
+   '<input type="number" class="field" aria-label="每份预算的 Token 数" min="100000" max="1000000000000" required value="'+n+'">'+
+   (model==='*'?'':'<button type="button" class="icon-tool" aria-label="删除折算" title="删除折算" data-remove>'+icon('Trash2')+'</button>')+'</div>'
+ }
+ modal('折算与个人预留','<label>官方周额度预留 (%)<input type="number" class="field" id="reservePct" min="0" max="100" required value="'+s.floor+'"></label>'+
+  '<p class="hint">仅保护启用周预算的应用。修改折算仅影响新请求，已扣积分保持不变。</p>'+
+  '<div class="p-row"><strong>模型</strong><span>Token / Plus</span></div><datalist id="subModels">'+subscriptionModels.map(m=>'<option value="'+esc(m.slug)+'"></option>').join('')+'</datalist>'+
+  '<div id="rateRows">'+Object.entries(s.rates).map(([m,n])=>rate(m,n)).join('')+'</div>'+
+  '<button type="button" class="text-action" id="newRate">'+icon('Plus')+'添加模型</button>',async()=>{
+    const rates=Object.create(null);
+    for(const row of $('rateRows').children){
+      const name=row.querySelector('input:not([type])')?.value.trim()??'*';
+      if(Object.hasOwn(rates,name))throw Error('请勿重复设置同一模型');
+      rates[name]=Number(row.querySelector('input[type=number]').value)
+    }
+    await postData('/api/subscription/policy',{floor:Number($('reservePct').value),rates})
+  });
+ $('newRate').onclick=()=>{$('rateRows').insertAdjacentHTML('beforeend',rate());$('rateRows').lastElementChild.firstChild.focus()};
+ $('rateRows').onclick=e=>{const del=e.target.closest('[data-remove]');if(del)del.parentElement.remove()}
+}
 function quotaWarnings(key){
  const used=state.balances?.[key.id]||{},limits=key.limits||{};
- return ['daily','monthly','total','tpm','rpm'].filter(k=>limits[k]&&used[k]>=limits[k]*.8).map(k=>limitNames[k]+' '+Math.floor(used[k]*100/limits[k])+'%')
+ const warnings=['daily','monthly','total','tpm','rpm'].filter(k=>limits[k]&&used[k]>=limits[k]*.8).map(k=>limitNames[k]+' '+Math.floor(used[k]*100/limits[k])+'%');
+ if(limits.weekly_points){
+   const n=weeklyUsed(key);
+   if(state.subscription.stale)warnings.push('周额度待同步');
+   else if(n>=limits.weekly_points*.8)warnings.push('周预算 '+Math.floor(n*100/limits.weekly_points)+'%')
+ }
+ return warnings
 }
 function editLimits(key){
  const used=state.balances?.[key.id]||{},limits=key.limits||{};
@@ -262,10 +421,12 @@ function editLimits(key){
    const hint=time?'本地时间':k==='reserve'?'默认预留 1,024':'当前 '+int(used[k]??0);
    return '<label><span class="field-label">'+name+'</span><input class="field" id="limit-'+k+'" type="'+(time?'datetime-local':'number')+'" '+(time?'':'min="1" max="100000000000000" step="1"')+' value="'+value+'" placeholder="'+(k==='reserve'?'1024':'不限')+'"><small class="hint">'+hint+'</small></label>'
  }).join('');
- modal(key.name+' · 配额与限流','<div class="limit-fields">'+fields+'</div><p class="hint">日、月按 UTC 结算。当前额度含在途预留，实际用量可能超出预留。超限后拒绝新请求。</p>'+(used.estimated?'<p class="warn">未返回用量的预留：'+int(used.estimated)+'</p>':''),async()=>{
+ modal(key.name+' · 配额与限流',weeklyEditor(key)+'<div class="limit-fields">'+fields+'</div><p class="hint">日、月按 UTC 结算。当前额度含在途预留，实际用量可能超出预留。超限后拒绝新请求。</p>'+(used.estimated?'<p class="warn">未返回用量的预留：'+int(used.estimated)+'</p>':''),async()=>{
    let limits={};for(const k in limitNames){let val=$('limit-'+k).value;if(val)limits[k]=k==='expires_at'?Math.floor(new Date(val).getTime()/1000):Number(val)}
+   if(budgetValue())limits.weekly_points=budgetValue();
    await postData('/api/keys/limits',{id:key.id,limits})
- })
+ });
+ bindWeeklyEditor(key)
 }
 function editPrice(model){
  const prices=report.prices[model]||{};
@@ -308,8 +469,17 @@ async function reload(reset=true){
  if(reset)logPage=0;
  const filtered=['usage','logs'].includes(currentPage),logs=currentPage==='logs';
  $('filters').hidden=!filtered;$('filterOutcome').hidden=!logs;
- $('customPeriod').hidden=period!=='custom';
+ const sub=currentPage==='subscription';
+ $('reloadReport').hidden=sub;
+ $('period').hidden=sub;$('customPeriod').hidden=sub||period!=='custom';
  $('reportError').hidden=true;
+ if(sub){
+   renderSubscription();
+   if(state.subscription.stale&&state.auth.logged_in&&!subscriptionAttempted&&state.scope!=='worker'){
+     subscriptionAttempted=true;syncSubscription()
+   }
+   return
+ }
  try{
    const args={...range(),page:logPage,logs};
    if(filtered)for(let name in filterNames){
@@ -329,6 +499,7 @@ async function reload(reset=true){
 }
 function renderReport(){
  if(!report||!captions[currentPage])return;
+ if(currentPage==='subscription'){renderSubscription();return}
  const d=report,s=d.summary,root=$('reportContent');
  trendObserver?.disconnect();
  if(currentPage==='logs'){root.innerHTML=renderLogs(d);return}
@@ -349,6 +520,7 @@ function renderReport(){
 }
 function live(){
  const worker=state?.scope==='worker';
+ if(currentPage==='subscription'&&!$('detailDialog').open&&!$('reportContent').contains(document.activeElement))renderSubscription();
  $('workerMessage').hidden=!worker;
  $('createKeyBtn').disabled=worker;
  $('newKeyName').disabled=worker;
@@ -483,6 +655,9 @@ function renderNodes(d){
 $('reportContent').onclick=async e=>{
  const button=e.target.closest('button,[data-log]');if(!button)return;
  const a=button.dataset;
+ if(a.budget)editLimits(state.api_keys.find(k=>k.id===a.budget));
+ if(button.id==='syncUsage')syncSubscription();
+ if(button.id==='editSubscription')editPolicy();
  if(a.metric){metric=a.metric;renderReport()}
  if(a.goto){resetFilters(false);showAppView(a.goto)}
  if(a.field)drill(a.field,a.value);
@@ -507,6 +682,6 @@ $('period').onclick=e=>{
 };
 $('dayFrom').value=$('dayTo').value=stamp(new Date()).slice(0,10);
 $('filters').onchange=()=>reload();
-$('reloadReport').onclick=()=>reload(false);
+$('reloadReport').onclick=()=>currentPage==='subscription'?syncSubscription():reload(false);
 setInterval(()=>{if(!document.hidden&&!$('detailDialog').open&&['overview','nodes'].includes(currentPage))reload()},15000);
 '''

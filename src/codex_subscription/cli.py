@@ -56,6 +56,8 @@ def main(argv: list[str] | None = None) -> int:
     subparsers.add_parser(
         "status", help="Show local login status without printing tokens."
     )
+    subscription = subparsers.add_parser("subscription", help="Show subscription limits and weekly policy.")
+    subscription.add_argument("--sync", action="store_true", help="Refresh allowance windows without inference.")
     subparsers.add_parser(
         "logout", help="Stop the local API and delete stored tokens."
     )
@@ -215,8 +217,28 @@ def main(argv: list[str] | None = None) -> int:
 
     auth = CodexOAuth()
     try:
+        if args.command == "subscription":
+            from .meter import initialize
+            from .subscription import Subscription
+
+            store = ApiKeyStore()
+            initialize(store)
+            account = Subscription(store, CodexSubscriptionClient(auth=auth, allow_login=False))
+            if args.sync:
+                account.sync()
+            info = account.view()
+            usage = info.pop("usage")
+            info["allocated"] = [
+                {"name": key.name, "weekly_points": key.limits["weekly_points"],
+                 **usage.get(key.id, {"spent": 0, "estimated": 0})}
+                for key in store.list() if "weekly_points" in key.limits
+            ]
+            print(json.dumps(info, ensure_ascii=False, indent=2))
+            return 0
+
         if args.command == "hub":
-            with HubServer(args.port, ApiKeyStore(), hub_token(create=True)) as hub_server:
+            client = CodexSubscriptionClient(auth=auth, allow_login=False)
+            with HubServer(args.port, ApiKeyStore(), hub_token(create=True), client) as hub_server:
                 print(f"csub hub listening on 127.0.0.1:{hub_server.server_port}", flush=True)
                 try:
                     hub_server.serve_forever()
