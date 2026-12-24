@@ -4,6 +4,12 @@ All notable changes are documented here.
 
 ## Unreleased
 
+## 0.12.1 - 2026-12-24
+
+- Stop injecting a command and file-edit prohibition when top-level instructions
+  are absent. Preserve caller policies, including Pi-style developer/system input
+  messages, and leave tool execution and authorization to the client.
+
 ## 0.12.0 - 2026-12-24
 
 - Add daily usage, weighted input cache hit rates, read/write breakdowns and trends

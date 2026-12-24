@@ -12,7 +12,7 @@ OpenAI-compatible API，并提供命令行工具与浏览器管理页面。
 > 使用前请自行确认账号、订阅和适用条款允许你的使用方式。不要共享 token、转售
 > 账号或用它绕过订阅限制。
 
-当前版本：`0.12.0`（alpha）。项目不依赖本机 Codex CLI，也不经过模型中间商。
+当前版本：`0.12.1`（alpha）。项目不依赖本机 Codex CLI，也不经过模型中间商。
 
 ## 功能
 
@@ -469,6 +469,11 @@ Codex backend 方言转换，不再把未知字段直接透传：
 | `stream_options` | 接受并忽略；Responses 最终事件仍会保留 backend 返回的 `usage`。 |
 | `temperature`、`top_p`、`previous_response_id`、`conversation`、`background` 等未实现标准参数 | 在本地返回 `400 invalid_request_error`，避免伪装参数已经生效。 |
 | 未知参数 | 在本地返回 `400 invalid_request_error`。 |
+
+对于 Pi 等把系统提示放在 `input` 的 `developer` 或 `system` 消息里的客户端，
+csub 保持消息顺序和内容，不再额外注入禁止工具操作的提示。未提供顶层
+`instructions` 时向后端传空字符串；显式指令照常保留。模型返回的函数调用由
+客户端按其权限执行并回传 `function_call_output`，csub 不执行命令或写入项目文件。
 
 忽略兼容字段时，HTTP 响应头 `X-Csub-Ignored-Request-Fields` 会列出字段名，流式和
 非流式请求一致。真正由 Codex backend 或 OAuth 产生的故障仍返回 `502`。因此 DSH

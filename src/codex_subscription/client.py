@@ -399,7 +399,9 @@ class CodexSubscriptionClient:
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.model,
-            "instructions": instructions or "直接回答用户。不要自行运行命令或修改文件。",
+            # Agents may supply their entire policy as system/developer input items.
+            # Keep the backend field present without adding a competing instruction.
+            "instructions": instructions or "",
             "input": input_items,
             "tools": tools or [],
             "tool_choice": "auto",

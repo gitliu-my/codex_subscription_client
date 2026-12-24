@@ -249,6 +249,7 @@ class ClientTests(unittest.TestCase):
         )
         payload = client._build_payload([], None, None, None)
         self.assertEqual(payload["model"], "test-model")
+        self.assertEqual(payload["instructions"], "")
         self.assertEqual(payload["reasoning"]["effort"], "medium")
         self.assertFalse(payload["store"])
         self.assertTrue(payload["stream"])

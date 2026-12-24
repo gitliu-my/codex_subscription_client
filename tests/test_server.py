@@ -488,6 +488,35 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(extra["reasoning"]["summary"], "detailed")
         self.assertNotIn("stream", extra)
 
+    def test_pi_responses_preserve_agent_policy_and_tool_loop(self) -> None:
+        api = SubscriptionApi(CodexSubscriptionClient(allow_login=False))
+        tool = {"type": "function", "name": "write", "parameters": {"type": "object"}}
+        call = {"type": "function_call", "call_id": "call_1", "name": "write",
+                "arguments": '{"path":"probe.txt"}'}
+        result = {"type": "function_call_output", "call_id": "call_1", "output": "OK"}
+        for role in ("developer", "system"):
+            with self.subTest(role=role):
+                items = [{"role": role, "content": "Only edit the sandbox."},
+                         {"role": "user", "content": "Create probe.txt."}]
+                body = {"input": items, "tools": [tool], "stream": True,
+                        "reasoning": {"effort": "high"}, "max_output_tokens": 32000}
+                event = {"type": "response.output_item.done", "item": call}
+                with patch.object(CodexSubscriptionClient, "_stream_authenticated",
+                                  return_value=iter([event])) as backend:
+                    self.assertEqual(list(api.responses_stream(body)), [event])
+                    payload = backend.call_args.args[0]
+                    self.assertEqual(payload["instructions"], "")
+                    self.assertEqual(payload["input"], items)
+                    self.assertEqual(payload["tools"], [tool])
+                    self.assertEqual(payload["tool_choice"], "auto")
+                followup = [*items, call, result]
+                with patch.object(CodexSubscriptionClient, "_stream_authenticated",
+                                  return_value=iter([])) as backend:
+                    list(api.responses_stream(dict(body, instructions="", input=followup)))
+                    payload = backend.call_args.args[0]
+                    self.assertEqual(payload["instructions"], "")
+                    self.assertEqual(payload["input"], followup)
+
     def test_dsh_like_responses_request_succeeds_through_fake_backend(self) -> None:
         captured_payloads: list[dict[str, object]] = []
         output = [
@@ -604,6 +633,7 @@ class ServerTests(unittest.TestCase):
         )
         self.assertEqual(result["output"][3]["type"], "image_generation_call")
         payload = captured_payloads[0]
+        self.assertEqual(payload["instructions"], "answer briefly")
         self.assertNotIn("max_output_tokens", payload)
         self.assertNotIn("prompt_cache_retention", payload)
         self.assertNotIn("prompt_cache_options", payload)
