@@ -267,7 +267,7 @@ class AgentGatewayTests(unittest.TestCase):
                     payload = self.send.call_args.args[0]
                     self.assertEqual(payload["instructions"], "")
                     self.assertEqual(payload["input"], [
-                        {"role": "system", "type": "message",
+                        {"role": "system",
                          "content": [{"type": "input_text", "text": "  policy\n"}]},
                         {"role": "user", "type": "message",
                          "content": [{"type": "input_text", "text": "ask"}]},
@@ -278,7 +278,7 @@ class AgentGatewayTests(unittest.TestCase):
                         {"type": "function_call", "call_id": "call_1", "name": "lookup",
                          "arguments": '{ "k": "v" }'},
                         {"type": "function_call_output", "call_id": "call_1", "output": "  result\n"},
-                        {"role": "system", "type": "message",
+                        {"role": "system",
                          "content": [{"type": "input_text", "text": "last"}]},
                     ])
                     self.assertEqual(payload["tools"], [{"type": "function", **self.tools[0]["function"]}])
@@ -323,6 +323,20 @@ class AgentGatewayTests(unittest.TestCase):
                 self.assertEqual(self.send.call_args.args[0], {
                     **body, "store": False, "stream": True, "model": "default",
                 })
+
+    def test_system_input_uses_backend_shorthand_without_changing_role_or_order(self) -> None:
+        parts = [{"type": "input_text", "text": "  one"}, {"type": "input_text", "text": "\ntwo"}]
+        items = [
+            {"type": "message", "role": "system", "content": parts},
+            {"type": "message", "role": "developer", "content": "keep"},
+            {"role": "system", "content": "already short"},
+            {"role": "user", "content": "hello"},
+        ]
+        for stream in (False, True):
+            self.post({"stream": stream, "instructions": "explicit", "input": items}, "responses")
+            payload = self.send.call_args.args[0]
+            self.assertEqual(payload["instructions"], "explicit")
+            self.assertEqual(payload["input"], [{"role": "system", "content": parts}, *items[1:]])
 
     def test_chat_rejects_unrepresentable_controls_before_upstream(self) -> None:
         for overrides in (

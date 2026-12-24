@@ -403,7 +403,14 @@ class CodexSubscriptionClient:
             # Agents may supply their entire policy as system/developer input items.
             # Keep the backend field present without adding a competing instruction.
             "instructions": instructions or "",
-            "input": input_items,
+            # The subscription backend accepts system input in the shorthand
+            # form only. Keep its role, content and position, including parts.
+            "input": [
+                {k: v for k, v in item.items() if k != "type"}
+                if item.get("role") == "system" and item.get("type") == "message"
+                else item
+                for item in input_items
+            ],
             "tools": tools or [],
             "store": False,
             "stream": True,

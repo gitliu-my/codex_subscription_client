@@ -263,6 +263,13 @@ class ClientTests(unittest.TestCase):
         with self.assertRaisesRegex(ResponsesCompatibilityError, "Unsafe.*model"):
             client._build_payload([], None, None, {"model": "other-model"})
 
+    def test_system_shorthand_does_not_mutate_caller_input(self) -> None:
+        client = CodexSubscriptionClient(allow_login=False)
+        items = [{"type": "message", "role": "system", "content": "policy"}]
+        payload = client._build_payload(items, None, None, None)
+        self.assertEqual(payload["input"], [{"role": "system", "content": "policy"}])
+        self.assertEqual(items[0]["type"], "message")
+
     @patch.dict(os.environ, {"CODEX_SUBSCRIPTION_CLIENT_VERSION": ""})
     def test_profile_and_models_are_self_contained(self) -> None:
         client = CodexSubscriptionClient(auth=FakeAuth(), allow_login=False)  # type: ignore[arg-type]

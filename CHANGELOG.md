@@ -4,6 +4,11 @@ All notable changes are documented here.
 
 ## Unreleased
 
+## 0.13.1 - 2026-12-24
+
+- Fix subscription backend rejection of explicit system message items on both text APIs.
+  Omit only the optional message type marker, preserving role, order, content and instructions.
+
 ## 0.13.0 - 2026-12-24
 
 - Preserve Chat system/developer message order, tool history, raw argument strings and text
