@@ -4,6 +4,12 @@ All notable changes are documented here.
 
 ## Unreleased
 
+## 0.11.1 - 2026-12-24
+
+- Set the default GPT-6.1 Terra conversion to 475 million tokens per 10,000 local
+  weekly points. This is a budgeting estimate, not an official plan allowance.
+  Saved custom rate tables, prior charges and in-flight reservations are unchanged.
+
 ## 0.11.0 - 2026-12-24
 
 - Add a subscription dashboard and `csub subscription [--sync]` with weekly and optional

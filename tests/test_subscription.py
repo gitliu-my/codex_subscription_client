@@ -67,6 +67,13 @@ class SubscriptionTests(unittest.TestCase):
         self.settle(self.admit(key=other), 1)
         self.assertEqual(self.spent(), 5000)
 
+    def test_terra_default_and_saved_policy(self):
+        self.settle(self.admit("gpt-6.1-terra"), 47_500_000)
+        self.assertEqual(self.spent(), 1000)
+        self.sub.configure({"floor": 0, "rates": {"*": 125_000_000}})
+        self.settle(self.admit("gpt-6.1-terra"), 12_500_000)
+        self.assertEqual(self.spent(), 2000)
+
     def test_preserve_rate_per_request_and_idempotent_completion(self):
         first = self.admit()
         self.sub.configure({"floor": 0, "rates": {"*": 1000000}})

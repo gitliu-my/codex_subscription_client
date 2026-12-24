@@ -22,7 +22,12 @@ SHORT = 5 * 3600
 MAX_AGE = 15 * 60
 POINTS = 10_000
 SCALE = 1_000_000  # integer micro-points
-DEFAULT_RATES = {"gpt-6.3-astra": 125_000_000, "gpt-6.2-sol": 268_000_000, "*": 125_000_000}
+DEFAULT_RATES = {
+    "gpt-6.3-astra": 125_000_000,
+    "gpt-6.2-sol": 268_000_000,
+    "gpt-6.1-terra": 475_000_000,
+    "*": 125_000_000,
+}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS subscription_windows (
