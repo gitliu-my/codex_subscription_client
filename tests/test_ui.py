@@ -46,6 +46,8 @@ class DashboardControllerTests(unittest.TestCase):
         self.key_directory.cleanup()
 
     def test_dashboard_exposes_multimodal_dual_path_workbench(self) -> None:
+        for field in ("instructions", "testText"):
+            self.assertRegex(DASHBOARD_HTML, f'<textarea [^>]*id="{field}"[^>]*></textarea>')
         self.assertIn('id="serviceView"', DASHBOARD_HTML)
         self.assertIn('id="testMode"', DASHBOARD_HTML)
         self.assertIn('id="testModel"', DASHBOARD_HTML)
@@ -430,6 +432,23 @@ class DashboardControllerTests(unittest.TestCase):
                 api_server.server_close()
                 api_thread.join(timeout=2)
 
+    def test_debugger_never_invents_or_trims_a_prompt(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            controller = DashboardController(Path(directory) / "settings.json")
+            with patch.object(controller, "_client") as client:
+                with self.assertRaisesRegex(ValueError, "请输入测试内容"):
+                    controller.test({})
+                with self.assertRaisesRegex(ValueError, "请输入测试内容"):
+                    list(controller.test_stream({"text": "   "}))
+                client.assert_not_called()
+                client.return_value.generate_response.return_value = CodexResponse(text="ok")
+                result = controller.test({"text": "  test\n", "instructions": "  system\n"})
+                self.assertEqual(result["request"]["instructions"], "  system\n")
+                self.assertEqual(result["request"]["input"][0]["content"][0]["text"], "  test\n")
+                result = controller.test({"images": [{"data_url": "data:image/png;base64,AA=="}]})
+                self.assertNotIn("instructions", result["request"])
+                self.assertEqual(result["request"]["input"][0]["content"][0]["text"], "")
+
     def test_direct_test_returns_request_response_and_image_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             controller = DashboardController(Path(directory) / "settings.json")
@@ -710,6 +729,8 @@ class DashboardControllerTests(unittest.TestCase):
         self.assertEqual(chat_result["text"], "API 链路成功")
         self.assertIn("/v1/chat/completions", chat_result["endpoint"])
         self.assertEqual(chat_result["response"]["object"], "chat.completion")
+        self.assertEqual([msg["role"] for msg in chat_result["request"]["messages"]], ["user"])
+        self.assertNotIn("instructions", responses_result["request"])
         self.assertEqual(responses_result["status"], 200)
         self.assertEqual(responses_result["text"], "API 链路成功")
         self.assertIn("/v1/responses", responses_result["endpoint"])

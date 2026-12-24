@@ -44,7 +44,7 @@ CLI / browser dashboard / Python caller
   operations, and live request authentication.
 - `client.py`: Codex client profile, model discovery, multimodal request conversion, retry,
   incremental SSE iteration, response aggregation, and usage parsing.
-- `responses_compat.py`: explicit public Responses capability policy, Codex backend option
+- `responses_compat.py`: explicit Responses and Chat Completions capability policy, backend option
   translation, ignored compatibility hints, validation, and invariant-preserving payload merges.
 - `transport.py`: shared HTTPS opener with a packaged CA bundle and `SSL_CERT_FILE` override.
 - `server.py`: local OpenAI-compatible HTTP facade, live Responses/Chat SSE forwarding,
@@ -80,7 +80,14 @@ event to the loopback client. Closing the downstream iterator closes that upstre
 same bounded semaphore covers streaming, non-streaming, and model-list requests so a long-running
 stream retains its slot until completion or cancellation.
 
-Responses request handling has four explicit classes: locally consumed envelope fields, supported
+Both text APIs prepare the same validated arguments for JSON and SSE before admission. Policy
+checks, metering and dispatch resolve the same model and effort. Chat messages keep their roles,
+order and content parts; never flatten agent policy into an instructions string or synthesize
+prompts. Translate named functions, allowed tool subsets and structured output without choosing
+tools on behalf of the agent. No implicit summary, verbosity, includes or parallel tool policy.
+The separate image-generation endpoint explicitly selects its image tool.
+
+Request handling has four explicit classes: locally consumed envelope fields, supported
 backend controls, safe compatibility hints that are ignored and reported in a response header, and
 unsupported/unknown fields rejected with a local `400`. Only translated backend controls reach
 `client.py`; its merge routine cannot replace model, instructions, input, tools, `store:false`, or

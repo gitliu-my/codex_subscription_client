@@ -184,6 +184,217 @@ class ImageGenerationTests(unittest.TestCase):
         self.assertEqual(self.post({"prompt": "test"})["data"][0]["b64_json"], self.PNG)
 
 
+class AgentGatewayTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.server = SubscriptionApiServer(
+            ("127.0.0.1", 0),
+            CodexSubscriptionClient(model="default", reasoning_effort="low", allow_login=False),
+            api_key="a" * 32,
+        )
+        thread = threading.Thread(target=self.server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        mock = patch.object(CodexSubscriptionClient, "_stream_authenticated")
+        self.send = mock.start()
+        self.addCleanup(mock.stop)
+        self.send.side_effect = lambda payload: iter([
+            {"type": "response.output_text.delta", "delta": "  ok\n"},
+            {"type": "response.completed", "response": {"usage": {"total_tokens": 7}}},
+        ])
+        self.messages = [
+            {"role": "system", "content": "  policy\n"},
+            {"role": "user", "content": "ask"},
+            {"role": "developer", "content": [
+                {"type": "text", "text": "rule A"}, {"type": "text", "text": "\nrule B"},
+            ]},
+            {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "call_1", "type": "function",
+                "function": {"name": "lookup", "arguments": '{ "k": "v" }'},
+            }]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "  result\n"},
+            {"role": "system", "content": "last"},
+        ]
+        self.tools = [{"type": "function", "function": {
+            "name": "lookup", "strict": True, "description": "Lookup",
+            "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
+        }}]
+
+    def post(self, body, route="chat/completions", status=200):
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.server.server_port}/v1/{route}",
+            data=json.dumps(body).encode(),
+            headers={"Authorization": "Bearer " + "a" * 32, "Content-Type": "application/json"},
+        )
+        try:
+            response = urllib.request.urlopen(request, timeout=3)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            data = response.read().decode()
+            self.assertEqual(response.status, status, data)
+            return response.headers.get("X-Csub-Ignored-Request-Fields"), data
+
+    def test_chat_json_and_sse_preserve_policy_tools_and_controls(self) -> None:
+        named = {"type": "function", "function": {"name": "lookup"}}
+        flat = {"type": "function", "name": "lookup"}
+        subset = {"type": "allowed_tools", "allowed_tools": {"mode": "required", "tools": [named]}}
+        schema = {"name": "answer", "schema": {"type": "object"}, "strict": False}
+        for choice, expected in (
+            ("none", "none"), ("auto", "auto"), ("required", "required"), (named, flat),
+            (subset, {"type": "allowed_tools", "mode": "required", "tools": [flat]}),
+        ):
+            for stream in (False, True):
+                with self.subTest(choice=choice, stream=stream):
+                    body = {
+                        "messages": self.messages, "tools": self.tools, "tool_choice": choice,
+                        "parallel_tool_calls": False, "stream": stream,
+                        "model": "test", "reasoning_effort": "high", "verbosity": "low",
+                        "service_tier": "auto", "prompt_cache_key": "test-cache",
+                        "response_format": {"type": "json_schema", "json_schema": schema},
+                        "max_tokens": 100, "temperature": 0,
+                    }
+                    if stream:
+                        body["stream_options"] = {"include_usage": True}
+                    ignored, data = self.post(body)
+                    self.assertEqual(ignored, "max_tokens, temperature")
+                    if stream:
+                        self.assertIn('"total_tokens": 7', data)
+                        self.assertIn("[DONE]", data)
+                    else:
+                        self.assertEqual(json.loads(data)["choices"][0]["message"]["content"], "  ok\n")
+                    payload = self.send.call_args.args[0]
+                    self.assertEqual(payload["instructions"], "")
+                    self.assertEqual(payload["input"], [
+                        {"role": "system", "type": "message",
+                         "content": [{"type": "input_text", "text": "  policy\n"}]},
+                        {"role": "user", "type": "message",
+                         "content": [{"type": "input_text", "text": "ask"}]},
+                        {"role": "developer", "type": "message", "content": [
+                            {"type": "input_text", "text": "rule A"},
+                            {"type": "input_text", "text": "\nrule B"},
+                        ]},
+                        {"type": "function_call", "call_id": "call_1", "name": "lookup",
+                         "arguments": '{ "k": "v" }'},
+                        {"type": "function_call_output", "call_id": "call_1", "output": "  result\n"},
+                        {"role": "system", "type": "message",
+                         "content": [{"type": "input_text", "text": "last"}]},
+                    ])
+                    self.assertEqual(payload["tools"], [{"type": "function", **self.tools[0]["function"]}])
+                    self.assertEqual(payload["tool_choice"], expected)
+                    self.assertIs(payload["parallel_tool_calls"], False)
+                    self.assertEqual(payload["reasoning"], {"effort": "high"})
+                    self.assertEqual(payload["model"], "test")
+                    self.assertEqual(payload["text"], {
+                        "verbosity": "low", "format": {"type": "json_schema", **schema},
+                    })
+                    self.assertEqual(payload["prompt_cache_key"], "test-cache")
+                    self.assertEqual(payload["service_tier"], "auto")
+                    for key in ("temperature", "max_tokens", "stream_options", "include"):
+                        self.assertNotIn(key, payload)
+
+    def test_both_routes_leave_unspecified_controls_to_backend(self) -> None:
+        for stream in (False, True):
+            for route, inputs in (
+                ("chat/completions", {"messages": [{"role": "user", "content": "hi"}]}),
+                ("responses", {"input": "hi"}),
+            ):
+                with self.subTest(route=route, stream=stream):
+                    ignored, _ = self.post(dict(inputs, stream=stream), route)
+                    self.assertIsNone(ignored)
+                    self.assertEqual(self.send.call_args.args[0], {
+                        "model": "default", "instructions": "", "tools": [],
+                        "input": [{"type": "message", "role": "user",
+                                   "content": [{"type": "input_text", "text": "hi"}]}],
+                        "stream": True, "store": False, "reasoning": {"effort": "low"},
+                    })
+
+    def test_responses_explicit_policy_and_controls_are_not_augmented(self) -> None:
+        body = {
+            "instructions": "  exact\n", "input": [{"role": "developer", "content": "policy"}],
+            "tools": [{"type": "function", "name": "lookup", "strict": False}],
+            "tool_choice": "none", "parallel_tool_calls": True, "include": [],
+            "reasoning": {"effort": "medium", "summary": "auto"}, "text": {"verbosity": "high"},
+        }
+        for stream in (False, True):
+            with self.subTest(stream=stream):
+                self.post(dict(body, stream=stream), "responses")
+                self.assertEqual(self.send.call_args.args[0], {
+                    **body, "store": False, "stream": True, "model": "default",
+                })
+
+    def test_chat_rejects_unrepresentable_controls_before_upstream(self) -> None:
+        for overrides in (
+            {"tool_choice": "invalid"}, {"tool_choice": "required", "tools": []},
+            {"tool_choice": {"type": "function", "function": {"name": "other"}}},
+            {"tool_choice": {"type": "allowed_tools", "allowed_tools": {"mode": "auto", "tools": []}}},
+            {"tools": [{"type": "function", "function": {"name": "x", "strict": "false"}}]},
+            {"parallel_tool_calls": "false"}, {"stream_options": {"include_usage": 1}},
+            {"response_format": {"type": "json_schema"}}, {"instructions": "not a Chat field"},
+            {"function_call": "none"}, {"store": True}, {"n": 2}, {"unknown": 1},
+        ):
+            for stream in (False, True):
+                with self.subTest(overrides=overrides, stream=stream):
+                    _, data = self.post({
+                        "stream": stream, "tools": self.tools,
+                        "messages": self.messages, **overrides,
+                    }, status=400)
+                    self.assertEqual(json.loads(data)["error"]["type"], "invalid_request_error")
+        self.send.assert_not_called()
+
+    def test_chat_preserves_raw_tool_arguments_in_both_modes(self) -> None:
+        raw = '{  "key" : "文字" }\n'
+        call = {"type": "function_call", "name": "lookup", "arguments": raw, "call_id": "c1"}
+        self.send.side_effect = lambda payload: iter([
+            {"type": "response.output_item.done", "item": call, "output_index": 0},
+            {"type": "response.completed", "response": {"output": [call]}},
+        ])
+        body = {"messages": self.messages[:2], "tools": self.tools}
+        _, data = self.post(body)
+        choice = json.loads(data)["choices"][0]
+        self.assertEqual(choice["finish_reason"], "tool_calls")
+        self.assertEqual(choice["message"]["tool_calls"][0]["function"]["arguments"], raw)
+        _, data = self.post(dict(body, stream=True))
+        chunks = [json.loads(line[6:]) for line in data.splitlines() if line.startswith("data: {")]
+        calls = [tool for chunk in chunks
+                 for tool in chunk["choices"][0]["delta"].get("tool_calls", [])]
+        self.assertEqual("".join(t["function"]["arguments"] for t in calls), raw)
+
+    def test_final_only_call_and_already_streamed_call_are_each_delivered_once(self) -> None:
+        first = {"type": "function_call", "name": "lookup", "call_id": "c1", "arguments": "{}"}
+        last = {**first, "call_id": "c2", "arguments": '{"v":2}'}
+        self.send.side_effect = lambda payload: iter([
+            {"type": "response.output_item.added", "item": first, "output_index": 0},
+            {"type": "response.function_call_arguments.delta", "delta": "{}", "output_index": 0},
+            {"type": "response.output_item.done", "item": first, "output_index": 0},
+            {"type": "response.completed", "response": {"output": [first, last]}},
+        ])
+        body = {"messages": self.messages[:2], "tools": self.tools, "parallel_tool_calls": True}
+        _, data = self.post(body)
+        calls = json.loads(data)["choices"][0]["message"]["tool_calls"]
+        self.assertEqual([call["id"] for call in calls], ["c1", "c2"])
+        _, data = self.post(dict(body, stream=True))
+        chunks = [json.loads(line[6:]) for line in data.splitlines() if line.startswith("data: {")]
+        calls = [tool for chunk in chunks
+                 for tool in chunk["choices"][0]["delta"].get("tool_calls", [])]
+        self.assertEqual([call["id"] for call in calls if "id" in call], ["c1", "c2"])
+        self.assertEqual("".join(t["function"]["arguments"] for t in calls), '{}{"v":2}')
+        self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "tool_calls")
+        self.assertIs(self.send.call_args.args[0]["parallel_tool_calls"], True)
+
+    def test_chat_does_not_send_success_before_upstream_starts(self) -> None:
+        self.send.side_effect = CodexBackendError("unavailable")
+        body = {"messages": self.messages[:2], "stream": True}
+        _, data = self.post(body, status=502)
+        self.assertEqual(json.loads(data)["error"]["message"], "unavailable")
+        self.send.side_effect = lambda payload: iter([{"type": "response.created"}])
+        _, data = self.post(body)
+        self.assertIn('"type": "error"', data)
+        self.assertNotIn("[DONE]", data)
+        self.assertNotIn('"finish_reason": "stop"', data)
+
+
 class ServerTests(unittest.TestCase):
     def test_application_keys_are_independent_from_control_key(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -389,7 +600,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(items[0]["content"][0]["text"], "hello")
 
     def test_chat_messages_support_system_text_and_images(self) -> None:
-        items, instructions = _chat_messages_to_input(
+        items = _chat_messages_to_input(
             [
                 {"role": "system", "content": "Be concise."},
                 {
@@ -404,8 +615,18 @@ class ServerTests(unittest.TestCase):
                 },
             ]
         )
-        self.assertEqual(instructions, "Be concise.")
-        self.assertEqual(items[0]["content"][1]["type"], "input_image")
+        self.assertEqual(items[0]["role"], "system")
+        self.assertEqual(items[0]["content"], [{"type": "input_text", "text": "Be concise."}])
+        self.assertEqual(items[1]["content"][1]["type"], "input_image")
+
+    def test_tool_output_preserves_text_parts_without_inserting_separators(self) -> None:
+        items = _chat_messages_to_input([{
+            "role": "tool", "tool_call_id": "call_1",
+            "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}],
+        }])
+        self.assertEqual(items[0]["output"], [
+            {"type": "input_text", "text": "a"}, {"type": "input_text", "text": "b"},
+        ])
 
     def test_chat_tools_are_converted_to_responses_shape(self) -> None:
         tools = _normalize_chat_tools(
@@ -422,6 +643,7 @@ class ServerTests(unittest.TestCase):
         )
         assert tools is not None
         self.assertEqual(tools[0]["name"], "local_time")
+        self.assertIs(tools[0]["strict"], False)
         self.assertNotIn("function", tools[0])
 
     def test_response_shapes_include_text_and_tool_calls(self) -> None:
@@ -508,7 +730,8 @@ class ServerTests(unittest.TestCase):
                     self.assertEqual(payload["instructions"], "")
                     self.assertEqual(payload["input"], items)
                     self.assertEqual(payload["tools"], [tool])
-                    self.assertEqual(payload["tool_choice"], "auto")
+                    self.assertNotIn("tool_choice", payload)
+                    self.assertNotIn("parallel_tool_calls", payload)
                 followup = [*items, call, result]
                 with patch.object(CodexSubscriptionClient, "_stream_authenticated",
                                   return_value=iter([])) as backend:
@@ -641,10 +864,7 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(payload["service_tier"], "auto")
         self.assertEqual(payload["reasoning"]["summary"], "detailed")
         self.assertEqual(payload["text"]["verbosity"], "low")
-        self.assertEqual(
-            payload["include"],
-            ["file_search_call.results", "reasoning.encrypted_content"],
-        )
+        self.assertEqual(payload["include"], ["file_search_call.results"])
         self.assertFalse(payload["store"])
         self.assertTrue(payload["stream"])
 

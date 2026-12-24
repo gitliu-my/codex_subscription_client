@@ -250,13 +250,12 @@ class ClientTests(unittest.TestCase):
         payload = client._build_payload([], None, None, None)
         self.assertEqual(payload["model"], "test-model")
         self.assertEqual(payload["instructions"], "")
-        self.assertEqual(payload["reasoning"]["effort"], "medium")
+        self.assertEqual(payload["reasoning"], {"effort": "medium"})
         self.assertFalse(payload["store"])
         self.assertTrue(payload["stream"])
-        self.assertIn("reasoning.encrypted_content", payload["include"])
         self.assertEqual(payload["tools"], [])
-        self.assertEqual(payload["tool_choice"], "auto")
-        self.assertFalse(payload["parallel_tool_calls"])
+        for field in ("include", "text", "tool_choice", "parallel_tool_calls"):
+            self.assertNotIn(field, payload)
 
     def test_payload_rejects_untranslated_options_that_could_override_invariants(self) -> None:
         client = CodexSubscriptionClient(allow_login=False)

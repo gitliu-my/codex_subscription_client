@@ -531,8 +531,8 @@ class DashboardController:
         if api_format not in {"chat", "responses"}:
             raise ValueError("API 格式无效。")
 
-        prompt = str(value.get("text") or "").strip() or "只回答：连接成功"
-        instructions = str(value.get("instructions") or "").strip()
+        prompt = str(value.get("text") or "")
+        instructions = str(value.get("instructions") or "")
         model = str(value.get("model") or self.config["model"]).strip()
         effort = str(
             value.get("reasoning_effort") or self.config["reasoning_effort"]
@@ -544,6 +544,9 @@ class DashboardController:
         image_tool = _image_generation_tool(value)
         if image_tool is not None and mode == "local_api" and api_format != "responses":
             raise ValueError("图片生成只支持 Responses API。")
+        images = _test_images(value.get("images"))
+        if not prompt.strip() and not images:
+            raise ValueError("请输入测试内容或选择图片。")
         return (
             mode,
             api_format,
@@ -551,7 +554,7 @@ class DashboardController:
             instructions,
             model,
             effort,
-            _test_images(value.get("images")),
+            images,
             image_tool,
         )
 
@@ -1303,7 +1306,7 @@ body{background:#fff;color:var(--ink)}
 <div class="workspace">
 <section class="panel lab">
   <div class="lab-head"><div class="lab-title"><h2>API 调试台</h2><p>验证订阅后端，或像第三方客户端一样请求本地 API</p></div><div class="mode-stack"><div id="testMode" class="segmented"><label><input type="radio" name="testMode" value="direct" checked><span>订阅直连</span></label><label><input type="radio" name="testMode" value="local_api"><span>本地 API</span></label></div><div id="apiFormat" class="segmented dim"><label><input type="radio" name="apiFormat" value="chat" checked><span>Chat Completions</span></label><label><input type="radio" name="apiFormat" value="responses"><span>Responses</span></label></div></div></div>
-  <div class="composer"><div class="prompt-column"><label class="field-label" for="instructions">系统提示词</label><textarea class="textarea" id="instructions" placeholder="可选，例如：使用中文简洁回答。">使用中文简洁回答，不要解释系统配置。</textarea><label class="field-label" for="testText">用户输入</label><textarea class="textarea prompt" id="testText">请说明你接收到了哪些输入，并只回答关键信息。</textarea></div><div class="media-column"><label class="field-label">图片输入</label><div id="uploadZone" class="upload-zone"><div><strong>拖入图片或从本机选择</strong><div>最多 4 张，单张不超过 6 MB</div><label class="button compact" for="imageInput">选择图片</label><input id="imageInput" class="image-input" type="file" accept="image/*" multiple></div></div><div id="imageList" class="image-list"></div><div class="image-output-control"><label class="stream-toggle"><input id="imageGeneration" type="checkbox"><span class="toggle-track" aria-hidden="true"></span><span>图片生成</span></label><div id="imageGenerationOptions" class="image-output-options hidden"><div><label class="field-label" for="imageQuality">质量</label><select class="select" id="imageQuality"><option value="low" selected>low</option><option value="medium">medium</option><option value="high">high</option><option value="auto">auto</option></select></div><div><label class="field-label" for="imageSize">尺寸</label><select class="select" id="imageSize"><option value="auto" selected>auto</option><option value="1024x1024">1024x1024</option><option value="1536x1024">1536x1024</option><option value="1024x1536">1024x1536</option></select></div></div></div></div></div>
+  <div class="composer"><div class="prompt-column"><label class="field-label" for="instructions">系统提示词</label><textarea class="textarea" id="instructions" placeholder="可选"></textarea><label class="field-label" for="testText">用户输入</label><textarea class="textarea prompt" id="testText" placeholder="输入测试内容"></textarea></div><div class="media-column"><label class="field-label">图片输入</label><div id="uploadZone" class="upload-zone"><div><strong>拖入图片或从本机选择</strong><div>最多 4 张，单张不超过 6 MB</div><label class="button compact" for="imageInput">选择图片</label><input id="imageInput" class="image-input" type="file" accept="image/*" multiple></div></div><div id="imageList" class="image-list"></div><div class="image-output-control"><label class="stream-toggle"><input id="imageGeneration" type="checkbox"><span class="toggle-track" aria-hidden="true"></span><span>图片生成</span></label><div id="imageGenerationOptions" class="image-output-options hidden"><div><label class="field-label" for="imageQuality">质量</label><select class="select" id="imageQuality"><option value="low" selected>low</option><option value="medium">medium</option><option value="high">high</option><option value="auto">auto</option></select></div><div><label class="field-label" for="imageSize">尺寸</label><select class="select" id="imageSize"><option value="auto" selected>auto</option><option value="1024x1024">1024x1024</option><option value="1536x1024">1536x1024</option><option value="1024x1536">1024x1536</option></select></div></div></div></div></div>
   <div class="runbar"><div id="runContext" class="run-context"><strong>订阅直连</strong><br>绕过本地 API，直接验证 OAuth 与模型后端</div><div class="run-actions"><label class="stream-toggle"><input id="streamMode" type="checkbox" checked><span class="toggle-track" aria-hidden="true"></span><span>流式输出</span></label><button id="runBtn" class="button primary run-button" onclick="runTest()">运行直连测试</button></div></div>
   <div class="result-area"><div class="tabs"><button class="tab active" data-view="output" onclick="showResult('output')">输出</button><button class="tab" data-view="response" onclick="showResult('response')">原始响应</button><button class="tab" data-view="request" onclick="showResult('request')">实际请求</button></div><div id="testResult" class="result-view output empty">运行测试后，结果会显示在这里。</div></div>
 </section>

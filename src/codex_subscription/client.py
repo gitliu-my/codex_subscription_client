@@ -62,6 +62,7 @@ class ToolCall:
     call_id: str
     name: str
     arguments: dict[str, Any]
+    raw_arguments: str | None = None
 
 
 @dataclass
@@ -404,13 +405,9 @@ class CodexSubscriptionClient:
             "instructions": instructions or "",
             "input": input_items,
             "tools": tools or [],
-            "tool_choice": "auto",
-            "parallel_tool_calls": bool(tools),
             "store": False,
             "stream": True,
-            "reasoning": {"effort": self.reasoning_effort, "summary": "auto"},
-            "text": {"verbosity": "medium"},
-            "include": ["reasoning.encrypted_content"],
+            "reasoning": {"effort": self.reasoning_effort},
         }
         return apply_backend_options(payload, extra_body)
 
@@ -496,12 +493,9 @@ def parse_response_events(
                     response_model = response["model"]
                 if isinstance(response.get("usage"), dict):
                     usage = dict(response["usage"])
-                if not output_items:
-                    fallback = response.get("output")
-                    if isinstance(fallback, list):
-                        output_items = [
-                            item for item in fallback if isinstance(item, dict)
-                        ]
+                fallback = response.get("output")
+                if isinstance(fallback, list) and len(fallback) > len(output_items):
+                    output_items = [item for item in fallback if isinstance(item, dict)]
 
     if not completed:
         return None
@@ -524,12 +518,14 @@ def parse_response_events(
             call_id = str(item.get("call_id") or item.get("id") or "")
             name = str(item.get("name") or "")
             if call_id and name:
-                tool_calls.append(
-                    ToolCall(call_id, name, _parse_arguments(item.get("arguments")))
-                )
+                arguments = item.get("arguments")
+                tool_calls.append(ToolCall(
+                    call_id, name, _parse_arguments(arguments),
+                    arguments if isinstance(arguments, str) else None,
+                ))
 
     return CodexResponse(
-        text=("".join(text_parts) or "".join(text_deltas)).strip(),
+        text="".join(text_parts) or "".join(text_deltas),
         tool_calls=tool_calls,
         output_items=output_items,
         response_id=response_id,

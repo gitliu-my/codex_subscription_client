@@ -12,7 +12,7 @@ OpenAI-compatible API，并提供命令行工具与浏览器管理页面。
 > 使用前请自行确认账号、订阅和适用条款允许你的使用方式。不要共享 token、转售
 > 账号或用它绕过订阅限制。
 
-当前版本：`0.12.1`（alpha）。项目不依赖本机 Codex CLI，也不经过模型中间商。
+当前版本：`0.13.0`（alpha）。项目不依赖本机 Codex CLI，也不经过模型中间商。
 
 ## 功能
 
@@ -245,6 +245,8 @@ csub ui
 耗时、总耗时、实时/最终输出速率和输入/输出/总 Token；结果页同时保留文本、原始事件
 和脱敏后的实际请求。开启“图片生成”后，实验台会通过 Responses 的
 `image_generation` 工具按输出顺序展示文字和图片，并提供质量、尺寸与下载控制。
+调试台的系统提示词和用户输入默认留空。没有文本和图片时不会代填测试语句或发起推理；
+只选图片也可以测试。调试台填写的内容只属于本次请求。
 
 macOS 上若创建或查看 Key 提示 `User interaction is not allowed`，请先确认
 「登录」钥匙串已解锁。如果管理页是通过 SSH 启动的，请退出该管理页进程，
@@ -456,13 +458,48 @@ API 默认最多同时向订阅后端发送 10 个请求，超过上限的请求
 `429`。可通过管理页或 `--max-concurrency` 调整。OAuth Token 过期时只会有一个请求
 执行刷新，其余并发请求复用刷新后的 Token。
 
+### Agent 与请求参数
+
+csub 负责认证、权限和用量控制、协议转换与转发。它不追加自然语言指令，不替 Agent
+决定是否运行命令、修改文件或调用哪个函数，也不执行客户端函数。调用方仍须检查模型
+返回的工具名称、参数和本机权限；`tool_choice` 不是执行授权。
+
+- 请求指定的模型和推理档位优先，未设置时使用服务配置；Key 不允许时返回 `403`，不换模型或降档。
+- 两条文本接口不再默认指定 `tool_choice`、`parallel_tool_calls`、`reasoning.summary`、
+  `text.verbosity` 或 `include`。确实需要推理摘要或加密推理内容的 Responses 客户端请显式传
+  `"reasoning":{"summary":"auto"}` 或 `"include":["reasoning.encrypted_content"]`。
+- 向上游固定使用 `store:false` 和 SSE；本地按 `stream` 返回 JSON 或事件流。
+  单独的图片生成接口会按请求选择图片工具，不会在普通对话中自动添加此工具。
+
+**Chat Completions**
+
+`/v1/chat/completions` 转成 Responses 时保留 `system`、`developer`、`user`、`assistant`
+消息的原始顺序、角色和文本分段，不把指令合并到顶层。函数调用与结果通过原调用 ID 关联；
+返回的函数参数字符串不做二次 JSON 编码转换。
+
+| 参数 | csub 行为 |
+| --- | --- |
+| `tools` | 支持函数工具，保留名称、描述、参数和 `strict`；Chat 未设 `strict` 时按非严格模式转换。 |
+| `tool_choice` | 支持 `none`、`auto`、`required`、指定函数、`allowed_tools` 函数子集。无效选择或引用未声明函数返回 `400`，不回退到 `auto`。 |
+| `parallel_tool_calls`、`service_tier`、`prompt_cache_key` | 传递显式值，包括 `false`。 |
+| `reasoning_effort`、`verbosity`、`response_format` | 转为 `reasoning.effort`、`text.verbosity`、`text.format`；格式支持 `text`、`json_object`、`json_schema`。实际可用性取决于上游。 |
+| `stream_options.include_usage` | 为 `true` 时在流末返回上游提供的用量。 |
+| `max_tokens`、`max_completion_tokens`、`temperature`、`top_p`、`prompt_cache_retention`、`prompt_cache_options` | 为兼容既有客户端接受并忽略，响应头列出字段名；不限制输出或调节采样。 |
+| `store:true`、多结果、旧版 `functions`/`function_call`、未知顶层参数 | 本地返回 `400`；请改用单结果和 `tools`/`tool_choice`。 |
+
+例如指定函数时传 `"tool_choice":{"type":"function","function":{"name":"lookup"}}`，
+并在 `tools` 中声明 `lookup`。工具和结构化输出的格式差异见
+[OpenAI 迁移指南](https://developers.openai.com/api/docs/guides/migrate-to-responses)。
+
+**Responses**
+
 `/v1/responses` 会实时转发上游 SSE，并从最终事件返回 `usage`。请求参数会先经过明确的
 Codex backend 方言转换，不再把未知字段直接透传：
 
 | 参数 | csub 行为 |
 | --- | --- |
 | `model`、`input`、`tools`、`instructions`、`stream` | 本地解析并构造 backend 请求。 |
-| `reasoning`（`effort`/`summary`/`context`/`mode`）、`tool_choice`、`parallel_tool_calls`、`text`（`format`/`verbosity`）、`include`、`service_tier`、`prompt_cache_key` | 校验后传给 backend；`reasoning`、`text` 和 `include` 会与 csub 必需值安全合并。 |
+| `reasoning`（`effort`/`summary`/`context`/`mode`）、`tool_choice`、`parallel_tool_calls`、`text`（`format`/`verbosity`）、`include`、`service_tier`、`prompt_cache_key` | 校验后传给 backend；保留显式值，不向 `include` 追加项目，空数组也保留。 |
 | `store` | 仅接受 `false` 或 `null`；csub 始终使用 `store:false`，不提供持久化 Response 状态。 |
 | `max_output_tokens` | 为兼容 OpenAI SDK/DSH 接受并忽略；**不会限制或截断输出**。 |
 | `prompt_cache_retention`、`prompt_cache_options` | 接受并忽略；当前不会改变 backend 缓存策略。 |

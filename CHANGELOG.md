@@ -4,6 +4,17 @@ All notable changes are documented here.
 
 ## Unreleased
 
+## 0.13.0 - 2026-12-24
+
+- Preserve Chat system/developer message order, tool history, raw argument strings and text
+  whitespace. Translate explicit tool choice (including named functions and allowed subsets),
+  parallelism, strictness, structured output, verbosity, cache key and service tier for JSON and SSE.
+- Stop forcing tool selection, parallelism, summary, verbosity or extra includes on text requests.
+  Explicitly request encrypted reasoning content or summaries if needed. The debugger opens blank.
+- Chat reports ignored sampling/token/cache hints in `X-Csub-Ignored-Request-Fields`. Invalid
+  controls and unsupported top-level fields now return 400 rather than being silently discarded.
+  Recover completion-only function calls, and report failed or truncated Chat streams as errors.
+
 ## 0.12.1 - 2026-12-24
 
 - Stop injecting a command and file-edit prohibition when top-level instructions

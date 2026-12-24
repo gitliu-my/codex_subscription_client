@@ -10,7 +10,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Iterator
 
@@ -21,11 +21,39 @@ from .auth import CodexOAuthError
 from .client import CodexBackendError, CodexResponse, CodexSubscriptionClient
 from .cluster import RemoteMeter, configured_meter
 from .responses_compat import (
-    ResponsesCompatibilityError,
     ignored_fields_header,
+    translate_chat_options,
     translate_responses_options,
 )
 from .settings import DEFAULT_MAX_CONCURRENCY
+
+
+@dataclass
+class _PreparedRequest:
+    """Validate once, then use identical backend arguments for JSON and SSE."""
+
+    client: CodexSubscriptionClient
+    arguments: dict[str, Any]
+    ignored_fields: tuple[str, ...]
+    responses_api: bool
+    include_usage: bool
+
+    def complete(self) -> dict[str, Any]:
+        result = self.client.create_response(**self.arguments)
+        render = _responses_body if self.responses_api else _chat_completion_body
+        return render(result, self.client.model)
+
+    def stream(self) -> Iterator[dict[str, Any]]:
+        events = self.client.iter_response_events(**self.arguments)
+        if self.responses_api:
+            yield from events
+            return
+        try:
+            yield from _chat_sse_event_stream(events, self.client.model, self.include_usage)
+        finally:
+            close = getattr(events, "close", None)
+            if callable(close):
+                close()
 
 
 class SubscriptionApi:
@@ -52,29 +80,16 @@ class SubscriptionApi:
         }
 
     def responses(self, body: dict[str, Any]) -> dict[str, Any]:
-        model, client, input_items, tools, instructions, extra_body = (
-            self._responses_request(body)
-        )
-        result = client.create_response(
-            input_items=input_items,
-            tools=tools,
-            instructions=instructions,
-            extra_body=extra_body,
-        )
-        return _responses_body(result, model)
+        return self.prepare(body, responses_api=True).complete()
 
-    def responses_stream(
-        self, body: dict[str, Any]
-    ) -> Iterator[dict[str, Any]]:
-        _, client, input_items, tools, instructions, extra_body = (
-            self._responses_request(body)
-        )
-        return client.iter_response_events(
-            input_items=input_items,
-            tools=tools,
-            instructions=instructions,
-            extra_body=extra_body,
-        )
+    def responses_stream(self, body: dict[str, Any]) -> Iterator[dict[str, Any]]:
+        return self.prepare(body, responses_api=True).stream()
+
+    def chat_completions(self, body: dict[str, Any]) -> dict[str, Any]:
+        return self.prepare(body, responses_api=False).complete()
+
+    def chat_completions_stream(self, body: dict[str, Any]) -> Iterator[dict[str, Any]]:
+        return self.prepare(body, responses_api=False).stream()
 
     def generate_image(self, body: dict[str, Any]) -> dict[str, Any]:
         tool = _image_generation_tool(body)
@@ -91,88 +106,33 @@ class SubscriptionApi:
         )
         return _image_generation_body(result, tool["output_format"])
 
-    def _responses_request(
-        self, body: dict[str, Any]
-    ) -> tuple[
-        str,
-        CodexSubscriptionClient,
-        list[dict[str, Any]],
-        list[dict[str, Any]] | None,
-        str | None,
-        dict[str, Any],
-    ]:
-        model = _optional_string(body.get("model")) or self.client.model
-        compatibility = translate_responses_options(body)
-        reasoning = compatibility.backend_options.get("reasoning")
-        effort = self.client.reasoning_effort
-        if isinstance(reasoning, dict):
-            effort = _optional_string(reasoning.get("effort")) or effort
+    def prepare(self, body: dict[str, Any], *, responses_api: bool) -> _PreparedRequest:
+        if responses_api:
+            options = translate_responses_options(body)
+            items = _normalize_responses_input(body.get("input"))
+            tools = _normalize_responses_tools(body.get("tools"))
+            instructions = body.get("instructions")
+        else:
+            options = translate_chat_options(body)
+            items = _chat_messages_to_input(body.get("messages"))
+            tools = _normalize_chat_tools(body.get("tools"))
+            instructions = None
+            _validate_chat_choice(options.backend_options.get("tool_choice"), tools)
 
-        client = self._request_client(model, effort)
-        return (
-            model,
-            client,
-            _normalize_responses_input(body.get("input")),
-            _normalize_responses_tools(body.get("tools")),
-            _optional_string(body.get("instructions")),
-            compatibility.backend_options,
+        model, effort = _requested_model_effort(
+            body, self.client.model, self.client.reasoning_effort, responses_api=responses_api
         )
-
-    def chat_completions(self, body: dict[str, Any]) -> dict[str, Any]:
-        model, client, input_items, tools, instructions = self._chat_request(body)
-        result = client.create_response(
-            input_items=input_items,
-            tools=tools,
-            instructions=instructions,
-        )
-        return _chat_completion_body(result, model)
-
-    def chat_completions_stream(
-        self, body: dict[str, Any]
-    ) -> Iterator[dict[str, Any]]:
-        model, client, input_items, tools, instructions = self._chat_request(body)
-        events = client.iter_response_events(
-            input_items=input_items,
-            tools=tools,
-            instructions=instructions,
-        )
-        stream_options = body.get("stream_options")
-        include_usage = isinstance(stream_options, dict) and (
-            stream_options.get("include_usage") is True
-        )
-
-        def converted() -> Iterator[dict[str, Any]]:
-            try:
-                yield from _chat_sse_event_stream(events, model, include_usage)
-            finally:
-                close = getattr(events, "close", None)
-                if callable(close):
-                    close()
-
-        return converted()
-
-    def _chat_request(
-        self, body: dict[str, Any]
-    ) -> tuple[
-        str,
-        CodexSubscriptionClient,
-        list[dict[str, Any]],
-        list[dict[str, Any]] | None,
-        str | None,
-    ]:
-        model = _optional_string(body.get("model")) or self.client.model
-        effort = self.client.reasoning_effort
-        if isinstance(body.get("reasoning_effort"), str):
-            effort = body["reasoning_effort"]
-
-        input_items, instructions = _chat_messages_to_input(body.get("messages"))
-        client = self._request_client(model, effort)
-        return (
-            model,
-            client,
-            input_items,
-            _normalize_chat_tools(body.get("tools")),
-            instructions,
+        return _PreparedRequest(
+            client=self._request_client(model, effort),
+            arguments={
+                "input_items": items, "tools": tools,
+                "instructions": instructions, "extra_body": options.backend_options,
+            },
+            ignored_fields=options.ignored_fields,
+            responses_api=responses_api,
+            include_usage=not responses_api and (
+                (body.get("stream_options") or {}).get("include_usage") is True
+            ),
         )
 
     def _request_client(self, model: str, effort: str) -> CodexSubscriptionClient:
@@ -318,41 +278,25 @@ class SubscriptionApiHandler(BaseHTTPRequestHandler):
                 responses_api=self.path == "/v1/responses",
             ))
             api = SubscriptionApi(api.client, self.trace)
-        if self.path == "/v1/responses":
-            if not self._policy_authorized(body, responses_api=True):
+        if self.path in ("/v1/responses", "/v1/chat/completions"):
+            responses_api = self.path == "/v1/responses"
+            if not self._policy_authorized(body, responses_api=responses_api):
                 return
             try:
-                compatibility = translate_responses_options(body)
-            except ResponsesCompatibilityError as exc:
+                request = api.prepare(body, responses_api=responses_api)
+            except ValueError as exc:
                 self._error(400, str(exc))
                 return
-            ignored = ignored_fields_header(compatibility.ignored_fields)
-            response_headers = (
-                {"X-Csub-Ignored-Request-Fields": ignored} if ignored else None
-            )
+            ignored = ignored_fields_header(request.ignored_fields)
+            headers = {"X-Csub-Ignored-Request-Fields": ignored} if ignored else None
             if body.get("stream") is True:
-                self._stream(
-                    api.responses_stream,
-                    body,
-                    response_headers=response_headers,
-                )
+                self._stream(request.stream, response_headers=headers)
             else:
-                self._call(
-                    lambda: api.responses(body),
-                    response_headers=response_headers,
-                )
+                self._call(request.complete, response_headers=headers)
             return
         if self.path == "/v1/images/generations":
             if self._policy_authorized(body, responses_api=False):
                 self._call(lambda: api.generate_image(body))
-            return
-        if self.path == "/v1/chat/completions":
-            if not self._policy_authorized(body, responses_api=False):
-                return
-            if body.get("stream") is True:
-                self._stream(api.chat_completions_stream, body)
-            else:
-                self._call(lambda: api.chat_completions(body))
             return
         self._error(404, "Not found")
 
@@ -377,8 +321,7 @@ class SubscriptionApiHandler(BaseHTTPRequestHandler):
 
     def _stream(
         self,
-        operation: Callable[[dict[str, Any]], Iterator[dict[str, Any]]],
-        body: dict[str, Any] | None = None,
+        operation: Callable[[], Iterator[dict[str, Any]]],
         response_headers: dict[str, str] | None = None,
     ) -> None:
         if not self._acquire_request_slot():
@@ -386,7 +329,7 @@ class SubscriptionApiHandler(BaseHTTPRequestHandler):
         events: Iterator[dict[str, Any]] | None = None
         started = False
         try:
-            events = operation(body or {})
+            events = operation()
             first = next(events)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -844,66 +787,93 @@ def _normalize_chat_tools(value: Any) -> list[dict[str, Any]] | None:
         if not isinstance(item, dict) or item.get("type") != "function":
             raise ValueError("only function tools are supported")
         function = item.get("function")
-        if not isinstance(function, dict) or not isinstance(function.get("name"), str):
+        if not isinstance(function, dict) or not _optional_string(function.get("name")):
             raise ValueError("function tool is missing function.name")
-        normalized.append(
-            {
-                "type": "function",
-                "name": function["name"],
-                "description": function.get("description", ""),
-                "parameters": function.get("parameters", {"type": "object"}),
-            }
-        )
+        if set(item) != {"type", "function"} or set(function) - {
+            "name", "description", "parameters", "strict"
+        }:
+            raise ValueError("unsupported function tool field")
+        if function.get("strict") is not None and not isinstance(function["strict"], bool):
+            raise ValueError("function.strict must be a boolean")
+        if function.get("description") is not None and not isinstance(function["description"], str):
+            raise ValueError("function.description must be a string")
+        if function.get("parameters") is not None and not isinstance(function["parameters"], dict):
+            raise ValueError("function.parameters must be an object")
+        # Chat defaults to non-strict schemas, unlike Responses.
+        tool = {
+            "type": "function", "name": function["name"], "strict": function.get("strict") is True,
+        }
+        for key in ("description", "parameters"):
+            if function.get(key) is not None:
+                tool[key] = function[key]
+        normalized.append(tool)
     return normalized
 
 
-def _chat_messages_to_input(value: Any) -> tuple[list[dict[str, Any]], str | None]:
+def _validate_chat_choice(choice: Any, tools: list[dict[str, Any]] | None) -> None:
+    if choice == "required" and not tools:
+        raise ValueError("tool_choice required needs at least one function")
+    if isinstance(choice, dict):
+        names = {tool["name"] for tool in tools or []}
+        selected = choice["tools"] if choice["type"] == "allowed_tools" else [choice]
+        if any(tool["name"] not in names for tool in selected):
+            raise ValueError("tool_choice refers to a function not declared in tools")
+
+
+def _chat_messages_to_input(value: Any) -> list[dict[str, Any]]:
     if not isinstance(value, list):
         raise ValueError("messages must be an array")
     input_items: list[dict[str, Any]] = []
-    instruction_parts: list[str] = []
     for message in value:
         if not isinstance(message, dict):
             raise ValueError("each message must be an object")
         role = message.get("role")
-        if role in {"system", "developer"}:
-            text = _message_text(message.get("content"))
-            if text:
-                instruction_parts.append(text)
-            continue
+        if message.get("function_call") is not None:
+            raise ValueError("legacy function_call is unsupported; use tool_calls")
         if role == "tool":
             call_id = _optional_string(message.get("tool_call_id"))
             if not call_id:
                 raise ValueError("tool message is missing tool_call_id")
+            output = message.get("content")
+            if isinstance(output, list):
+                output = _chat_content(output, role)
+            elif not isinstance(output, str):
+                raise ValueError("tool content must be text or an array of text parts")
             input_items.append(
                 {
                     "type": "function_call_output",
                     "call_id": call_id,
-                    "output": _message_text(message.get("content")),
+                    "output": output,
                 }
             )
             continue
-        if role not in {"user", "assistant"}:
+        if role not in ("user", "assistant", "system", "developer"):
             raise ValueError(f"unsupported message role: {role}")
         content = _chat_content(message.get("content"), role)
         if content:
             input_items.append({"type": "message", "role": role, "content": content})
-        if role == "assistant":
-            for tool_call in message.get("tool_calls") or []:
-                if not isinstance(tool_call, dict):
-                    continue
+        elif role != "assistant":
+            raise ValueError(f"{role} message is missing content")
+        if message.get("tool_calls") is not None:
+            if role != "assistant" or not isinstance(message["tool_calls"], list):
+                raise ValueError("tool_calls must be an assistant array")
+            for tool_call in message["tool_calls"]:
+                if not isinstance(tool_call, dict) or tool_call.get("type", "function") != "function":
+                    raise ValueError("only function tool_calls are supported")
                 function = tool_call.get("function")
-                if not isinstance(function, dict):
-                    continue
+                if (not isinstance(function, dict) or not _optional_string(tool_call.get("id"))
+                        or not _optional_string(function.get("name"))
+                        or not isinstance(function.get("arguments"), str)):
+                    raise ValueError("tool_calls require id, function.name and string arguments")
                 input_items.append(
                     {
                         "type": "function_call",
-                        "call_id": str(tool_call.get("id") or ""),
-                        "name": str(function.get("name") or ""),
-                        "arguments": str(function.get("arguments") or "{}"),
+                        "call_id": tool_call["id"],
+                        "name": function["name"],
+                        "arguments": function["arguments"],
                     }
                 )
-    return input_items, "\n\n".join(instruction_parts) or None
+    return input_items
 
 
 def _chat_content(value: Any, role: str) -> list[dict[str, Any]]:
@@ -919,7 +889,9 @@ def _chat_content(value: Any, role: str) -> list[dict[str, Any]]:
         if not isinstance(item, dict):
             raise ValueError("message content item must be an object")
         if item.get("type") == "text":
-            content.append({"type": text_type, "text": str(item.get("text") or "")})
+            if not isinstance(item.get("text"), str):
+                raise ValueError("message text must be a string")
+            content.append({"type": text_type, "text": item["text"]})
         elif item.get("type") == "image_url" and role == "user":
             image_url = item.get("image_url")
             if isinstance(image_url, dict):
@@ -934,20 +906,6 @@ def _chat_content(value: Any, role: str) -> list[dict[str, Any]]:
         else:
             raise ValueError(f"unsupported message content type: {item.get('type')}")
     return content
-
-
-def _message_text(value: Any) -> str:
-    if isinstance(value, str):
-        return value
-    if isinstance(value, list):
-        return "\n".join(
-            str(item.get("text") or "")
-            for item in value
-            if isinstance(item, dict) and item.get("type") == "text"
-        )
-    if value is None:
-        return ""
-    return json.dumps(value, ensure_ascii=False)
 
 
 def _responses_body(result: CodexResponse, model: str) -> dict[str, Any]:
@@ -972,7 +930,8 @@ def _chat_completion_body(result: CodexResponse, model: str) -> dict[str, Any]:
             "type": "function",
             "function": {
                 "name": call.name,
-                "arguments": json.dumps(call.arguments, ensure_ascii=False),
+                "arguments": (call.raw_arguments if call.raw_arguments is not None
+                              else json.dumps(call.arguments, ensure_ascii=False)),
             },
         }
         for call in result.tool_calls
@@ -996,6 +955,22 @@ def _chat_completion_body(result: CodexResponse, model: str) -> dict[str, Any]:
     }
 
 
+def _chat_events_with_final_calls(
+    events: Iterator[dict[str, Any]],
+) -> Iterator[dict[str, Any]]:
+    # Some upstreams only supply the completed calls in response.output. Feed
+    # them through the same call-id/index deduplication as regular done events.
+    for event in events:
+        if event.get("type") in ("response.completed", "response.done"):
+            response = event.get("response")
+            output = response.get("output") if isinstance(response, dict) else None
+            if isinstance(output, list):
+                for index, item in enumerate(output):
+                    if isinstance(item, dict) and item.get("type") == "function_call":
+                        yield {"type": "response.output_item.done", "output_index": index, "item": item}
+        yield event
+
+
 def _chat_sse_event_stream(
     events: Iterator[dict[str, Any]], model: str, include_usage: bool
 ) -> Iterator[dict[str, Any]]:
@@ -1007,15 +982,17 @@ def _chat_sse_event_stream(
         "created": created,
         "model": model,
     }
-    yield _chat_stream_chunk(base, {"role": "assistant"})
-
     tool_indexes: dict[str, int] = {}
+    announced: set[int] = set()
     streamed_arguments: set[int] = set()
-    completed = False
     had_tool_calls = False
 
-    for event in events:
+    for number, event in enumerate(_chat_events_with_final_calls(events)):
         event_type = event.get("type")
+        if event_type in ("error", "response.failed", "response.incomplete"):
+            raise CodexBackendError(f"Codex backend stream: {event_type}")
+        if number == 0:
+            yield _chat_stream_chunk(base, {"role": "assistant"})
         if event_type == "response.output_text.delta" and isinstance(
             event.get("delta"), str
         ):
@@ -1036,10 +1013,10 @@ def _chat_sse_event_stream(
                 (tool_indexes[key] for key in keys if key in tool_indexes),
                 len(set(tool_indexes.values())),
             )
-            is_new = all(key not in tool_indexes for key in keys)
             for key in keys:
                 tool_indexes[key] = index
-            if is_new:
+            if index not in announced:
+                announced.add(index)
                 yield _chat_stream_chunk(
                     base,
                     {
@@ -1093,14 +1070,9 @@ def _chat_sse_event_stream(
                 usage_chunk["choices"] = []
                 usage_chunk["usage"] = _chat_usage(usage)
                 yield usage_chunk
-            completed = True
+            return
 
-    if not completed:
-        yield _chat_stream_chunk(
-            base,
-            {},
-            finish_reason="tool_calls" if had_tool_calls else "stop",
-        )
+    raise CodexBackendError("Codex backend returned an incomplete event stream")
 
 
 def _chat_stream_chunk(
