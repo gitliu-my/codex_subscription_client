@@ -14,6 +14,7 @@ from typing import Iterator
 from .api_keys import ApiKeyRecord, ApiKeyStore, _now, _record
 from .auth import CodexOAuthError
 from .metrics import Observation, WRITE_FIELDS
+from .reports import UsageStats
 from . import subscription
 
 SCHEMA = """
@@ -55,6 +56,7 @@ _COLUMNS = tuple(Observation.__dataclass_fields__)
 _INSERT = ("INSERT OR IGNORE INTO requests (" + ",".join(_COLUMNS) + ") VALUES ("
            + ",".join(":" + k for k in _COLUMNS) + ")")
 LEASE_SECONDS = 900
+LIMIT_ORDER = ("concurrency", "rpm", "tpm", "daily", "monthly", "total")
 
 
 def periods(at: float) -> dict[str, str]:
@@ -77,6 +79,36 @@ def balances(db: sqlite3.Connection, key_id: str, now: float) -> dict:
         "SELECT COUNT(*) FROM leases WHERE key_id=? AND renewed>?", (key_id, now - LEASE_SECONDS)
     ).fetchone()[0]
     return usage
+
+
+def _blocked(limits, used):
+    return next((k for k in LIMIT_ORDER if k in limits and used[k] >= limits[k]), "")
+
+
+def _quota(db, key, owner, now):
+    limits = key.limits
+    used = balances(db, key.id, now)
+    current = datetime.fromtimestamp(now, timezone.utc)
+    next_month = datetime(current.year + (current.month == 12), current.month % 12 + 1, 1,
+                          tzinfo=timezone.utc)
+    minute = (int(now) // 60 + 1) * 60
+    resets = dict(rpm=minute, tpm=minute, daily=(int(now) // 86400 + 1) * 86400,
+                  monthly=int(next_month.timestamp()))
+    counters = {}
+    for name in LIMIT_ORDER:
+        limit = limits.get(name)
+        counters[name] = dict(limit=limit, used=used[name], resets_at=resets.get(name),
+                              remaining=max(0, limit - used[name]) if limit is not None else None)
+    weekly, reason = None, ""
+    if "weekly_points" in limits:
+        weekly, reason = subscription.key_budget(db, owner, key.id, limits["weekly_points"], now)
+    reason = _blocked(limits, used) or reason
+    status = "limited" if reason else "available"
+    if reason in ("subscription_unavailable", "temporarily_unavailable"):
+        status = "unavailable"
+    return dict(as_of=int(now), status=status, reason=reason or None,
+                expires_at=limits.get("expires_at"), weekly=weekly, limits=counters,
+                estimated_tokens=used["estimated"])
 
 
 def _charge(db, key_id, at, tokens, calls, estimated=0):
@@ -109,6 +141,8 @@ class Meter:
         self._reader.row_factory = sqlite3.Row
         self._reader.execute("PRAGMA query_only=ON")
         self._lock = threading.Lock()
+        self._stats = UsageStats()
+        self._stats_slots = threading.BoundedSemaphore(2)
         self._live = set()
         self.events: queue.Queue = queue.Queue(maxsize=4096)
         self.dropped = 0
@@ -125,6 +159,26 @@ class Meter:
                 "SELECT * FROM api_keys WHERE secret_hash=? AND enabled=1", (fingerprint,)
             ).fetchone()
         return _record(row) if row else None
+
+    def usage(self, key: ApiKeyRecord, days: int | None = None) -> dict:
+        owner = None
+        if days is None and "weekly_points" in key.limits and self.subscription:
+            try:
+                owner = self.subscription.owner()
+            except (OSError, ValueError, CodexOAuthError):
+                pass  # No verified account: report an unavailable budget instead of a fresh one.
+        if days is not None and not self._stats_slots.acquire(blocking=False):
+            raise OSError("Usage queries busy")
+        try:
+            with self.store._connection() as db:
+                db.execute("PRAGMA query_only=ON")
+                db.execute("BEGIN")
+                if days is not None:
+                    return self._stats.for_key(db, key.id, days, time.time())
+                return _quota(db, key, owner, time.time())
+        finally:
+            if days is not None:
+                self._stats_slots.release()
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
@@ -150,9 +204,9 @@ class Meter:
         with self._transaction() as db:
             now = time.time()
             used = balances(db, key.id, now)
-            for name in ("concurrency", "rpm", "tpm", "daily", "monthly", "total"):
-                if name in limits and used[name] >= limits[name]:
-                    return name
+            reason = _blocked(limits, used)
+            if reason:
+                return reason
             # The backend can exceed a requested output budget. Reserve at most the
             # remaining balance, then account actual usage even when it overruns.
             remaining = [limits[k] - used[k] for k in ("tpm", "daily", "monthly", "total")

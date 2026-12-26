@@ -236,23 +236,53 @@ def _weighted_tokens(event):
     return (inp - reads) * input_weight + reads + out * output_weight, estimated and inp > 0
 
 
+def _weekly_block(window, left, floor, now):
+    if not left:
+        return "weekly_points"
+    if 100 - window["used"] <= floor:
+        return "subscription_reserve"
+    if window["short_used"] == 100 and window["short_resets"] > now:
+        return "subscription_5h"
+    return ""
+
+
+def _weekly_balance(db, cycle, key_id, points):
+    row = db.execute("SELECT spent,estimated FROM weekly_spend WHERE cycle=? AND key_id=?",
+                     (cycle, key_id)).fetchone()
+    spent, estimated = row or (0, 0)
+    return spent, estimated, max(0, points * SCALE - spent)
+
+
+def key_budget(db, owner, key_id, points, now):
+    """Return only this application's budget, never the underlying account snapshot."""
+    window = _window(db, owner)
+    if _stale(window, now):
+        return dict(limit_points=points, used_points=None, estimated_points=None,
+                    reserved_points=None, remaining_points=None, resets_at=None), "subscription_unavailable"
+    cycle = window["cycle"]
+    spent, estimated, left = _weekly_balance(db, cycle, key_id, points)
+    held = db.execute("SELECT COALESCE(SUM(reserved),0) FROM weekly_holds WHERE cycle=? AND key_id=?",
+                      (cycle, key_id)).fetchone()[0]
+    reason = _weekly_block(window, left, _policy(db)["floor"], now)
+    if reason in ("subscription_reserve", "subscription_5h"):
+        reason = "temporarily_unavailable"
+    return dict(limit_points=points, used_points=(spent - held) / SCALE,
+                estimated_points=estimated / SCALE, reserved_points=held / SCALE,
+                remaining_points=left / SCALE, resets_at=window["resets"]), reason
+
+
 def reserve(db, owner, obs, limits, tokens, now):
     window = _window(db, owner)
     if _stale(window, now):
         return "subscription_unavailable"
     policy = _policy(db)
     cycle = window["cycle"]
-    row = db.execute("SELECT spent FROM weekly_spend WHERE cycle=? AND key_id=?",
-                     (cycle, obs.key_id)).fetchone()
-    left = max(0, limits["weekly_points"] * SCALE - (row[0] if row else 0))
-    obs.quota = {"resets_at": window["resets"], "remaining_points": left / SCALE}
-    if not left:
-        return "weekly_points"
-    if 100 - window["used"] <= policy["floor"]:
-        return "subscription_reserve"
-    if (window["short_used"] == 100 and window["short_resets"] > now):
-        obs.quota["resets_at"] = window["short_resets"]
-        return "subscription_5h"
+    _, _, left = _weekly_balance(db, cycle, obs.key_id, limits["weekly_points"])
+    reason = _weekly_block(window, left, policy["floor"], now)
+    reset = window["short_resets"] if reason == "subscription_5h" else window["resets"]
+    obs.quota = {"resets_at": reset, "remaining_points": left / SCALE}
+    if reason:
+        return reason
     rate = policy["rates"].get(obs.model, policy["rates"]["*"])
     input_weight, _ = WEIGHTS.get(obs.model, WEIGHTS["*"])
     hold = min(left, max(1, _units(tokens * input_weight, rate)))

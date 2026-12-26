@@ -104,7 +104,7 @@ class HubHandler(BaseHTTPRequestHandler):
         except (TypeError, KeyError, ValueError, OverflowError, RecursionError):
             self.send_error(400)
             return
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError):
             self.send_error(503)
             return
         self.send_response(200)
@@ -128,6 +128,12 @@ class HubHandler(BaseHTTPRequestHandler):
             if key and not key.is_system:
                 return {**asdict(key), "name": "", "prefix": ""}
             return None
+        if self.path == "/usage":
+            key = meter.lookup(body["fingerprint"])
+            if (not key or key.is_system or key.id != body["key_id"]
+                    or key.limits.get("expires_at", math.inf) <= time.time()):
+                raise ValueError
+            return meter.usage(key, body["days"])
         if self.path == "/admit":
             key = meter.lookup(body["fingerprint"])
             if not key or key.is_system or key.id != body["key_id"]:
@@ -215,6 +221,9 @@ class RemoteMeter:
             raise
         self._local.fingerprint = fingerprint
         return ApiKeyRecord(**data) if data else None
+
+    def usage(self, key, days=None):
+        return self._rpc("usage", key_id=key.id, fingerprint=self._local.fingerprint, days=days)
 
     def admit(self, key, obs):
         if not key.limits:

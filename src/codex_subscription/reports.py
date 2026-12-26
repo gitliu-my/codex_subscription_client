@@ -1,4 +1,4 @@
-"""Indexed, read-only projections for the local management UI."""
+"""Indexed projections for key holders and the local management UI."""
 
 from __future__ import annotations
 
@@ -7,11 +7,13 @@ import math
 import threading
 import time
 from collections import Counter, OrderedDict
+from datetime import datetime, timezone
 
 from . import pricing
 from .api_keys import ApiKeyStore
-from .meter import balances, initialize
 from .metrics import OUTCOMES, ROUTES, label
+
+USAGE_DAYS = (1, 7, 30)
 
 
 class Histogram:
@@ -86,13 +88,27 @@ def _combine(parts):
             "priced_tokens": counts["priced_tokens"]}
 
 
-class Reports:
-    def __init__(self, keys: ApiKeyStore):
-        self.keys = keys
+def _public_totals(parts):
+    counts = _combine(parts)
+    attempts = counts.get("attempts", 0)
+    result = {name: counts.get(name, 0) for name in (
+        "requests", "attempts", "success", "limited", "rejected", "cancelled", "missing",
+        "tokens", "input_tokens", "output_tokens", "input_samples", "read_samples",
+        "write_samples", "reasoning_samples", "measured_input", "images_in", "images_out",
+    )}
+    for name, samples in (("cached", "read_samples"), ("non_cached", "read_samples"),
+                          ("cache_write", "write_samples"), ("reasoning", "reasoning_samples")):
+        result[name] = counts[name] if result[samples] else None
+    return dict(result, success_rate=100 * counts["success"] / attempts if attempts else None,
+                hit_rate=counts["hit_rate"], first_ms=counts["first_ms"],
+                p95_first_ms=counts["p95"], duration_ms=counts["duration_ms"])
+
+
+class UsageStats:
+    def __init__(self):
         self._cache = OrderedDict()
         self._lock = threading.Lock()
         self._size = 0
-        initialize(keys)
 
     def _slice(self, db, sql, params, step, offset, version):
         key = (sql, *params, step, offset, version)
@@ -124,7 +140,41 @@ class Reports:
                     self._size -= removed
         return rows
 
+    def for_key(self, db, key_id, days, now):
+        # Scope the SQL itself. Never construct the admin report (logs, names, nodes, prices).
+        if type(days) is not int or days not in USAGE_DAYS or not key_id:
+            raise ValueError("Invalid usage range or key")
+        db.create_aggregate("histogram", 1, Histogram)
+        versions = dict(db.execute("SELECT day,version FROM report_versions"))
+        start = (int(now // 86400) + 1 - days) * 86400
+        sql = " FROM requests WHERE key_id=? AND at>=? AND at<?"
+        parts, daily, models = [], [], {}
+        for lo in range(start, start + days * 86400, 86400):
+            hi = min(lo + 86400, now)
+            version = versions.get(lo // 86400, 0) if hi - lo == 86400 else None
+            day = []
+            for dims, part in self._slice(db, sql, [key_id, lo, hi], 86400, 0, version):
+                day.append(part)
+                models.setdefault(dims[0], []).append(part)
+            parts.extend(day)
+            date = datetime.fromtimestamp(lo, timezone.utc).date().isoformat()
+            daily.append(dict(date=date, **_public_totals(day)))
+        ranked = [dict(model=model, **_public_totals(values)) for model, values in models.items()]
+        ranked.sort(key=lambda r: (-r["tokens"], -r["requests"], r["model"] or ""))
+        return dict(as_of=int(now), start_at=start, days=days, timezone="UTC",
+                    summary=_public_totals(parts), daily=daily, by_model=ranked[:50],
+                    models_truncated=len(ranked) > 50)
+
+
+class Reports(UsageStats):
+    def __init__(self, keys: ApiKeyStore):
+        from .meter import initialize
+        super().__init__()
+        self.keys = keys
+        initialize(keys)
+
     def limits(self):
+        from .meter import balances
         now = time.time()
         with self.keys._connection() as db:
             return {row["id"]: balances(db, row["id"], now)

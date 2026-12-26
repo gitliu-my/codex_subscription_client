@@ -22,7 +22,7 @@ CLI / browser dashboard / Python caller
   Token-limited calls reserve against all active periods under BEGIN IMMEDIATE. Live workers
   renew in-flight leases; after 15 minutes without renewal the sweeper releases abandoned
   concurrency and retains reserved tokens as estimates.
-- `reports.py`: dashboard-only snapshot queries, hourly/daily series and versioned full-day
+- `reports.py`: dashboard queries and separate key-scoped aggregates, hourly/daily series and versioned full-day
   cache. Histograms are merged across intervals for P95, never averaged. Cache hit rates
   use sums over inputs with reported reads. Nullable write counters preserve unknowns.
 - `pricing.py`: offline OpenAI Standard reference prices. Group by per-request context tier
@@ -38,6 +38,9 @@ CLI / browser dashboard / Python caller
 - `cluster.py`: optional authenticated loopback coordinator, remote worker adapter,
   node heartbeat and drain. External routing stays with the existing HTTP health checker.
 - `platform_ui.py`: inlined, offline management views and Lucide icons with license notices.
+- `usage_ui.py`: standalone key-holder view on the API port. Fetches only the caller's
+  quota and usage aggregates. The API or Hub reads the current ledger snapshot without
+  admission or subscription sync. Stats use a separate two-query concurrency limit.
 
 - `auth.py`: PKCE login, callback listener, headless manual callback handling, token
   persistence, single-flight refresh, and status.

@@ -7,6 +7,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -90,6 +91,131 @@ class PlatformTests(unittest.TestCase):
     def rows(self, count):
         eventually(lambda: self.report.query({})["summary"]["requests"] >= count)
         return self.report.query({"logs": True})["logs"]
+
+    def usage(self, api, path="/v1/usage", *, key=None, status=200):
+        headers = {} if key == "" else {"Authorization": "Bearer " + (key or self.secret)}
+        conn = http.client.HTTPConnection("127.0.0.1", api.server_port, timeout=3)
+        try:
+            conn.request("GET", path, headers=headers)
+            response = conn.getresponse()
+            self.assertEqual(response.status, status)
+            self.assertEqual(response.getheader("Cache-Control"), "no-store")
+            self.assertIsNone(response.getheader("X-Request-ID"))
+            return json.loads(response.read())
+        finally:
+            conn.close()
+
+    def test_usage_is_authenticated_and_cannot_select_another_key(self):
+        api = self.api(Meter(self.keys))
+        _, other = self.keys.create("private-label")
+        self.keys.set_limits(self.key.id, {"total": 10, "reserve": 1})
+        self.assertEqual(self.post(api)[0], 200)
+        self.rows(1)
+        for path in ("/v1/usage", "/v1/usage/stats"):
+            for key in ("", "not-the-key"):
+                self.usage(api, path, key=key, status=401)
+            for query in ("?key_id=" + self.key.id, "?logs=true", "?key=dummy"):
+                self.usage(api, path + query, key=other, status=400)
+            payload = json.dumps(self.usage(api, path, key=other))
+            for private in (self.secret, other, self.key.id, "private-label", "private-prompt",
+                            "private-response", "demo", '"keys"', '"logs"', '"node"', '"prices"'):
+                self.assertNotIn(private, payload)
+        for path in ("/v1/usage?days=1", "/v1/usage/stats?days=2",
+                     "/v1/usage/stats?days=7&days=1", "/v1/usage/stats?days=7&key_id=test"):
+            self.usage(api, path, status=400)
+        result = self.usage(api, key=other)
+        self.assertIsNone(result["weekly"])
+        self.assertIsNone(result["limits"]["total"]["limit"])
+        self.assertEqual(result["limits"]["total"]["used"], 0)
+        self.assertEqual(self.usage(api, "/v1/usage/stats", key=other)["summary"]["requests"], 0)
+        self.assertEqual(self.usage(api)["reason"], "total")
+        self.keys.set_limits(self.key.id, {"expires_at": int(time.time())-1})
+        self.usage(api, status=403)
+        self.keys.set_enabled(self.key.id, False)
+        self.usage(api, "/v1/usage/stats", status=401)
+        self.assertEqual(self.keys.get(self.key.id).request_count, 1)
+        self.assertEqual(self.report.query({})["summary"]["requests"], 1)
+
+    def test_usage_view_is_only_a_static_shell(self):
+        api = self.api(Meter(self.keys))
+        conn = http.client.HTTPConnection("127.0.0.1", api.server_port, timeout=3)
+        try:
+            conn.request("GET", "/v1/usage/view")
+            response = conn.getresponse()
+            html = response.read().decode()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.getheader("Cache-Control"), "no-store")
+            policy = response.getheader("Content-Security-Policy")
+            self.assertIn("frame-ancestors 'none'", policy)
+            self.assertIn("connect-src 'self'", policy)
+            self.assertIn("form-action 'none'", policy)
+            self.assertIn('nonce="' + policy.split("script-src 'nonce-")[1].split("'")[0] + '"', html)
+            self.assertIn('type="password"', html)
+            self.assertIn('Authorization:', html)
+            for private in (self.key.id, self.secret, api.api_key, "localStorage", "sessionStorage",
+                            "innerHTML", "/__csub/", "管理页面", "/api/keys"):
+                self.assertNotIn(private, html)
+        finally:
+            conn.close()
+        self.usage(api, "/v1/usage/view?key=dummy", key="", status=401)
+
+    def test_usage_queries_do_not_compete_with_inference_slots(self):
+        api = self.api(Meter(self.keys))
+        with api.meter._stats_slots, api.meter._stats_slots:
+            self.usage(api, "/v1/usage/stats", status=503)
+            self.assertEqual(self.usage(api)["status"], "available")
+            self.assertEqual(self.post(api)[0], 200)
+        self.rows(1)
+        with api.request_slots, api.request_slots:
+            self.assertEqual(self.usage(api, "/v1/usage/stats")["summary"]["tokens"], 16)
+            self.assertEqual(self.usage(api)["limits"]["total"]["used"], 16)
+        self.assertEqual(self.keys.get(self.key.id).request_count, 1)
+
+    def test_usage_without_accounting_has_no_fallback(self):
+        api = self.start(SubscriptionApiServer(("127.0.0.1", 0),
+                         CodexSubscriptionClient(allow_login=False), api_key=self.secret))
+        self.usage(api, status=503)
+        self.usage(api, "/v1/usage/stats", status=503)
+
+    def test_usage_utc_resets_and_unlimited_key(self):
+        api = self.api(Meter(self.keys))
+        midnight = int(datetime(2030, 1, 1, tzinfo=timezone.utc).timestamp())
+        self.keys.set_limits(self.key.id, {"rpm": 10, "daily": 500, "monthly": 900,
+                                          "expires_at": midnight + 300})
+        with patch("time.time", return_value=midnight-5):
+            data = self.usage(api)
+        self.assertEqual(data["expires_at"], midnight + 300)
+        self.assertEqual(data["status"], "available")
+        for limit in ("rpm", "tpm", "daily", "monthly"):
+            self.assertEqual(data["limits"][limit]["resets_at"], midnight)
+        self.assertEqual(data["limits"]["daily"]["remaining"], 500)
+        self.assertIsNone(data["limits"]["total"]["resets_at"])
+        self.assertIsNone(data["limits"]["tpm"]["remaining"])
+
+    def test_usage_stats_weighted_cache_missing_data_and_late_events(self):
+        api = self.api(Meter(self.keys))
+        today = int(time.time() // 86400) * 86400
+        self.record_usage(today - 86400 * 7, 1000, 1000, model="outside")
+        self.record_usage(today - 86401, 100, 90, model="first")
+        self.record_usage(today - 1, 900, 0, model="second")
+        stats = self.usage(api, "/v1/usage/stats")
+        self.assertEqual(len(stats["daily"]), 7)
+        self.assertEqual([r["tokens"] for r in stats["daily"][-3:]], [110, 910, 0])
+        self.assertEqual(stats["summary"]["hit_rate"], 9)
+        self.assertEqual(stats["summary"]["non_cached"], 910)
+        self.assertEqual(stats["summary"]["success_rate"], 100)
+        self.assertEqual(stats["summary"]["reasoning"], 8)
+        self.assertEqual([r["model"] for r in stats["by_model"]], ["second", "first"])
+        self.record_usage(today - 100, 500, None, model="third")
+        data = self.usage(api, "/v1/usage/stats?days=7")
+        self.assertEqual(data["summary"]["hit_rate"], 9)
+        self.assertEqual(data["summary"]["tokens"], 1530)
+        self.assertIsNone(data["by_model"][1]["cached"])
+        self.assertEqual(self.usage(api, "/v1/usage/stats?days=30")["summary"]["tokens"], 2540)
+        empty = self.usage(api, "/v1/usage/stats?days=1")["summary"]
+        self.assertEqual(empty["requests"], 0)
+        for name in ("hit_rate", "success_rate", "first_ms", "cache_write", "reasoning"):
+            self.assertIsNone(empty[name])
 
     def test_session_affinity_is_stable_across_routes_but_isolated_per_key(self):
         api = self.api()
@@ -521,6 +647,57 @@ class PlatformTests(unittest.TestCase):
             upstream.assert_not_called()
         self.assertEqual(sub.view()["usage"][self.key.id]["spent"], 113.6)
 
+    def test_usage_weekly_hold_exhaustion_and_reset(self):
+        api = self.api(Meter(self.keys))
+        sub = self.weekly(api.meter)
+        obs = Observation(self.key.id, ROUTES[0], model="demo")
+        self.assertEqual(api.meter.admit(self.keys.get(self.key.id), obs), "")
+        hold = self.usage(api)
+        self.assertEqual(hold["limits"]["concurrency"]["used"], 1)
+        self.assertEqual(hold["weekly"], dict(limit_points=100, used_points=0,
+                         reserved_points=2, estimated_points=0, remaining_points=98,
+                         resets_at=sub.view()["resets"]))
+        obs.started = True
+        api.meter.finish(obs)
+        self.assertEqual(self.usage(api)["weekly"]["estimated_points"], 2)
+        for status in (200, 200, 429):
+            self.assertEqual(self.post(api)[0], status)
+        self.rows(4)
+        quota = self.usage(api)
+        self.assertEqual((quota["reason"], quota["status"]), ("weekly_points", "limited"))
+        self.assertEqual(quota["weekly"]["used_points"], 115.6)
+        self.assertEqual(quota["weekly"]["reserved_points"], 0)
+        self.assertEqual(quota["weekly"]["remaining_points"], 0)
+        stats = self.usage(api, "/v1/usage/stats")["summary"]
+        self.assertEqual((stats["requests"], stats["limited"], stats["tokens"]), (4, 1, 32))
+        self.assertEqual(stats["cache_write"], 6)
+        new_reset = int(time.time()) + 86400
+        sub.record(sub.owner(), {"rate_limit": {"primary_window": {
+            "limit_window_seconds": 604800, "used_percent": 0, "reset_at": new_reset,
+        }}}, time.time())
+        reset = self.usage(api)["weekly"]
+        self.assertEqual((reset["remaining_points"], reset["resets_at"]), (100, new_reset))
+        self.assertEqual(self.usage(api, "/v1/usage/stats")["summary"], stats)
+
+    def test_usage_unavailable_budget_is_not_unlimited(self):
+        api = self.api(Meter(self.keys))
+        self.keys.set_limits(self.key.id, {"weekly_points": 100})
+        unavailable = self.usage(api)
+        self.assertEqual(unavailable["status"], "unavailable")
+        self.assertIsNone(unavailable["weekly"]["remaining_points"])
+        sub = self.weekly(api.meter)
+        sub.configure({"floor": 99, "rates": {"*": 100000}})
+        paused = self.usage(api)
+        self.assertEqual(paused["reason"], "temporarily_unavailable")
+        self.assertEqual(paused["weekly"]["remaining_points"], 100)
+        self.assertFalse({"owner", "floor", "short_used", "rates", "usage"} & paused.keys())
+        with patch("time.time", return_value=time.time()+901):
+            stale = self.usage(api)
+        self.assertEqual(stale["status"], "unavailable")
+        self.assertEqual(stale["weekly"], unavailable["weekly"])
+        self.assertGreater(stale["limits"]["rpm"]["resets_at"], paused["limits"]["rpm"]["resets_at"])
+        sub.client.auth.get_access_token.assert_not_called()
+
     def test_dashboard_blocks_weekly_settings_on_old_api(self):
         ctrl = DashboardController(self.root / "settings.json", self.keys)
         body = {"id": self.key.id, "limits": {"weekly_points": 5000, "daily": 1000}}
@@ -542,6 +719,11 @@ class PlatformTests(unittest.TestCase):
         status, raw, _ = self.post(a)
         self.assertEqual(status, 429)
         self.assertEqual(json.loads(raw)["error"]["code"], "weekly_points")
+        self.rows(3)
+        self.assertEqual(self.usage(b)["weekly"]["used_points"], 113.6)
+        self.assertEqual(self.usage(a, "/v1/usage/stats")["summary"]["tokens"], 32)
+        _, other = self.keys.create("another")
+        self.assertEqual(self.usage(b, "/v1/usage/stats", key=other)["summary"]["requests"], 0)
 
     def test_shared_allowance_primary_to_backup_and_hub_outage(self):
         hub, a, b = self.cluster()

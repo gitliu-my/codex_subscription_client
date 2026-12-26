@@ -54,4 +54,4 @@ __all__ = [
     "image_to_url",
 ]
 
-__version__ = "0.14.0"
+__version__ = "0.15.0"

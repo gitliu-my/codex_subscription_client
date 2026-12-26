@@ -45,7 +45,16 @@ compatibility migration period.
 
 ## Usage and optional coordinator
 
-Only the authenticated management UI exposes reports, key budgets and node maintenance.
+Only the authenticated management UI exposes cross-key reports, budget administration
+and node maintenance. The public `/v1/usage/view` shell contains no account data and
+uses no dashboard credentials or third-party assets. Its two read-only data endpoints
+require an enabled, unexpired Bearer key. They derive the key ID from authentication,
+not request parameters, and return only its counters and aggregates, never detailed
+logs, account-wide percentages, identifiers, prices or node information. Queries are
+not metered as inference. Anyone sharing a key also shares its usage history. Use a
+trusted HTTPS origin for remote access, never put secrets in URLs, and do not expose
+the local dashboard or control endpoints.
+
 The state response excludes the control key. Inference records contain IDs, bounded model
 and effort labels, route, counters, timings, status and categorized errors, not prompts,
 outputs, authorization headers, image bytes, client IPs or raw upstream error messages.

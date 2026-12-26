@@ -4,6 +4,16 @@ All notable changes are documented here.
 
 ## Unreleased
 
+## 0.15.0 - 2026-12-26
+
+- Add a standalone key-holder page at `/v1/usage/view` and authenticated, read-only
+  `GET /v1/usage` and `GET /v1/usage/stats`. Show the caller's weekly points, holds,
+  resets, raw limits and 1/7/30-day trends by day and model. No inference calls,
+  account-wide subscription balances, other keys or request logs. Upgrade the Hub
+  before workers and restart the API. Allowlist the three exact paths if proxied.
+- Display whole points on both the key-holder and management pages (`<1` for positive
+  fractions below one). API responses and settlement keep their original precision.
+
 ## 0.14.0 - 2026-12-26
 
 - Restore Codex cache affinity for Responses and Chat Completions (JSON and SSE).

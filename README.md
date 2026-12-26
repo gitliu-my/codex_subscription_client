@@ -12,7 +12,7 @@ OpenAI-compatible API，并提供命令行工具与浏览器管理页面。
 > 使用前请自行确认账号、订阅和适用条款允许你的使用方式。不要共享 token、转售
 > 账号或用它绕过订阅限制。
 
-当前版本：`0.14.0`（alpha）。项目不依赖本机 Codex CLI，也不经过模型中间商。
+当前版本：`0.15.0`（alpha）。项目不依赖本机 Codex CLI，也不经过模型中间商。
 
 ## 功能
 
@@ -23,6 +23,7 @@ OpenAI-compatible API，并提供命令行工具与浏览器管理页面。
 - 文本、图片和结构化 function calling。
 - Python SDK。
 - 本地 `/v1/models`、`/v1/responses`、`/v1/chat/completions` 和 `/v1/images/generations`。
+- 应用 Key 自助查询：`/v1/usage/view`、`/v1/usage` 和 `/v1/usage/stats`。
 - 每个应用独立 API Key，可从 CLI 或本机管理页创建、查看、复制、重命名、
   配置模型/推理档位白名单、禁用和删除；应用 Key 原始值保存在系统安全存储中。
 - 宽屏管理 UI：登录、模型选择、服务启停、图片输入，以及订阅直连/本地 API
@@ -301,6 +302,47 @@ csub keys limits csub_live_ab12cd34 --set '{}'
 已发出但未收到 usage 的请求保守保留预留数，单独显示，不混入实测 Token。已知
 参数错误、排队失败和上游明确拒绝会退回 Token 预留。未配置额度时统计异步写入，
 刚开启限额可能有短暂的统计延迟。清空限制不清除账本。统计用于个人运维，不作财务结算。
+
+### 应用 Key 自助查询
+
+升级并重启 API 后，打开 [我的用量](http://127.0.0.1:8317/v1/usage/view)，输入
+**自己的应用 Key**。页面由 API 端口提供，不需要启动管理页。查询只读，不发起模型
+请求，不扣积分，不占推理并发，也不计入请求统计。超限后仍可查。若多人共用同一把
+Key，看到的是这把 Key 的合计数据；需要隔离时请每人单独发 Key。
+
+程序接入使用相同的 Bearer 认证。以下示例从环境变量读取已设置的应用 Key：
+
+```bash
+base=http://127.0.0.1:8317/v1
+curl -sS -H "Authorization: Bearer $CSUB_API_KEY" "$base/usage"
+curl -sS -H "Authorization: Bearer $CSUB_API_KEY" "$base/usage/stats?days=7"
+```
+
+| GET 路径 | 返回 |
+| --- | --- |
+| `/v1/usage` | `status`（`available`、`limited`、`unavailable`）、`reason`、`expires_at`、周积分 `weekly`、原始限额 `limits` 和累计估算 Token `estimated_tokens`。额度可用不保证上游在线。 |
+| `/v1/usage/stats?days=7` | 今天、近 7 天（默认）或近 30 天，含今天，按 UTC 自然日。返回 `summary`、`daily`（含空白日）、`by_model`（按 Token 排名前 50，截断标识 `models_truncated`）。 |
+| `/v1/usage/view` | 无数据的独立页面，认证后同源读取上面两个接口。页面不把 Key 写入 URL、Cookie 或浏览器存储；退出或离开页面时清空。 |
+
+- 时间戳为 Unix 秒。页面按浏览器本地时间展示到期和重置时刻。
+  `weekly: null` 表示没设周预算。否则 `limit_points` 为上限，`used_points` 是已结算
+  （含 `estimated_points`），`reserved_points` 是在途预留，`remaining_points` 扣除二者后最低为零。
+  `resets_at` 随订阅周窗口同步，**不等于近 7 天图表的截止时间**。快照失效时除了
+  上限其余周字段为 `null`；上游额度保护只显示暂不可用，不返回账号总量和已用比例。
+  自助页和管理页的积分均显示为整数，非零不足 1 分显示 `<1`；账本和接口保留原精度。
+- `limits` 按 `rpm`、`tpm`、`concurrency`、`daily`、`monthly`、`total` 返回
+  `used`（含预留）、`limit`、`remaining` 和 `resets_at`。不限额或无固定重置时间时
+  对应字段为 `null`。并发只统计登记过租约的请求。
+- 各统计行返回请求数、限流和拒绝、Token 明细、缓存、推理、首字均值和 P95、成功请求平均耗时。
+  `hit_rate` 和 `success_rate` 是百分数，分别按有明细的输入和实际推理尝试加权；
+  没有有效样本时为 `null`。详情不足时看 `missing`、`read_samples` 和 `input_samples`。
+  统计只含已落库记录，不把在途或估算 Token 当作实测用量。
+- 不接受 Key ID、日志筛选或 URL 密钥。无效或停用返回 401，过期返回 403；
+  不支持的查询参数返回 400，计量服务不可用或统计繁忙返回 503。仅传单一密钥、
+  没有计量库的嵌入式服务不提供统计。
+- 反代时仅在可信的 HTTPS 站点逐条放行这三个路径，保留前缀下的相对路径、
+  `Authorization` 和 `days` 参数，禁用缓存和敏感请求头日志。不要转发管理端口、
+  `/__csub/` 或分发兼容控制 Key。使用 Hub 时先升级 Hub，再升级工作节点。
 
 ### 订阅中心与每周预算
 

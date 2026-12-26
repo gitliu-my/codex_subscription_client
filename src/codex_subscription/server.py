@@ -21,6 +21,7 @@ from .metrics import Observation, ROUTES
 from .auth import CodexOAuthError
 from .client import CodexBackendError, CodexResponse, CodexSubscriptionClient
 from .cluster import RemoteMeter, configured_meter
+from .reports import USAGE_DAYS
 from .responses_compat import (
     ignored_fields_header,
     translate_chat_options,
@@ -233,6 +234,9 @@ class SubscriptionApiHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self) -> None:  # noqa: N802
+        if self.path == "/v1/usage/view":
+            self._usage_view()
+            return
         if self.path == "/health":
             if self.server.node != "local" and not self.server.meter.healthy():
                 self._json(503, {"status": "unavailable"})
@@ -240,6 +244,28 @@ class SubscriptionApiHandler(BaseHTTPRequestHandler):
             self._json(200, {"status": "ok"})
             return
         if not self._authorized():
+            return
+        path, _, query = self.path.partition("?")
+        if path in ("/v1/usage", "/v1/usage/stats"):
+            days = None
+            if path == "/v1/usage/stats":
+                choices = {f"days={d}": d for d in USAGE_DAYS}
+                days = choices.get(query or "days=7")
+                if days is None:
+                    self._error(400, "Expected only days=1, days=7 or days=30")
+                    return
+            elif query:
+                self._error(400, "Usage does not accept query parameters")
+                return
+            if not self.server.meter:
+                self._error(503, "Usage service unavailable")
+                return
+            try:
+                data = self.server.meter.usage(self._authenticated_api_key, days)
+            except (OSError, sqlite3.Error):
+                self._error(503, "Usage service unavailable")
+                return
+            self._json(200, data)
             return
         if self.path == "/__csub/status":
             self._json(200, {"status": "running", "pid": os.getpid(),
@@ -254,6 +280,23 @@ class SubscriptionApiHandler(BaseHTTPRequestHandler):
             )
             return
         self._error(404, "Not found")
+
+    def _usage_view(self) -> None:
+        from .usage_ui import USAGE_HTML
+        nonce = secrets.token_hex(16)
+        page = USAGE_HTML.replace("__NONCE__", nonce).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; connect-src 'self'; frame-ancestors 'none'; "
+                         f"base-uri 'none'; form-action 'none'; script-src 'nonce-{nonce}'; "
+                         f"style-src 'nonce-{nonce}'")
+        self.send_header("Content-Length", str(len(page)))
+        self.end_headers()
+        self.wfile.write(page)
 
     def do_POST(self) -> None:  # noqa: N802
         if self.path in ROUTES and self.server.meter:

@@ -1,7 +1,7 @@
 """Local analytics views, inlined for offline and frozen installations."""
 
 # Lucide SVGs, distributed with upstream notices.
-NAV = r'''
+ICONS = r'''
 <!--
 ISC License
 
@@ -48,7 +48,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 -->
-<svg width="0" height="0" style="position:absolute" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+<svg class="csub-icons" width="0" height="0" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
 <symbol id="iPanelsTopLeft" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"></rect><path d="M3 9h18"></path><path d="M9 21V9"></path></symbol>
 <symbol id="iChartNoAxesCombined" viewBox="0 0 24 24"><path d="M12 16v5"></path><path d="M16 14.639V21"></path><path d="M20 10.656V21"></path><path d="m22 3-8.646 8.646a.5.5 0 0 1-.708 0L9.354 8.354a.5.5 0 0 0-.707 0L2 15"></path><path d="M4 18.463V21"></path><path d="M8 14.656V21"></path></symbol>
 <symbol id="iScrollText" viewBox="0 0 24 24"><path d="M15 12h-5"></path><path d="M15 8h-5"></path><path d="M19 17V5a2 2 0 0 0-2-2H4"></path><path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3"></path></symbol>
@@ -74,6 +74,9 @@ SOFTWARE.
 <symbol id="iPlus" viewBox="0 0 24 24"><path d="M5 12h14"></path><path d="M12 5v14"></path></symbol>
 <symbol id="iCalendarDays" viewBox="0 0 24 24"><path d="M8 2v3"></path><path d="M16 2v3"></path><rect x="3" y="3" width="18" height="18" rx="2"></rect><path d="M3 9h18"></path><path d="M8 13h.01"></path><path d="M12 13h.01"></path><path d="M16 13h.01"></path><path d="M8 17h.01"></path><path d="M12 17h.01"></path><path d="M16 17h.01"></path></symbol>
 </svg>
+'''
+
+NAV = ICONS + r'''
 <nav class="app-nav" aria-label="管理页面">
   <button class="app-nav-button" data-app-view="overview" aria-controls="analyticsView" onclick="showAppView('overview')"><svg class="pi" aria-hidden="true"><use href="#iPanelsTopLeft"></use></svg>概览</button>
   <button class="app-nav-button" data-app-view="usage" aria-controls="analyticsView" onclick="showAppView('usage')"><svg class="pi" aria-hidden="true"><use href="#iChartNoAxesCombined"></use></svg>用量统计</button>
@@ -131,6 +134,7 @@ PAGES = r'''
 '''
 
 STYLES = r'''
+.csub-icons{position:absolute}
 :root{--ink:#19252e;--blue:#135fc7;--teal:#087e67;--line:#e1e6ea;--muted:#657482;--top:#151c23}
 button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid #3487e3;outline-offset:2px}
 .pi{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round;flex:none}
@@ -275,7 +279,11 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 }
 '''
 
-SCRIPT = r'''
+POINTS_JS = r'''
+const pts=n=>n==null?'—':n>0&&n<1?'<1':Math.round(n).toLocaleString('en-US');
+'''
+
+SCRIPT = POINTS_JS + r'''
 let currentPage='overview',period='24',metric='requests',logPage=0,report=null,queryId=0,filtersPending={},trendObserver=null;
 const captions={overview:'概览',usage:'用量统计',logs:'请求日志',subscription:'订阅中心',models:'模型管理',nodes:'服务节点'};
 const resultLabels={success:'成功',cancelled:'客户端取消',incomplete:'响应不完整',invalid:'参数错误',denied:'拒绝',limited:'限流',timeout:'超时',upstream:'上游失败',internal:'内部错误',unavailable:'服务不可用'};
@@ -312,7 +320,6 @@ function modal(title,html,save){
 const postData=(url,body)=>request(url,{method:'POST',body:JSON.stringify(body)});
 const weeklyUsed=k=>state.subscription.usage[k.id]?.spent||0;
 const plus=n=>Number((n/10000).toFixed(4))+' Plus';
-const pts=n=>n>0&&n<.001?'<0.001':int(n);
 const presets=[0,2500,5000,10000,20000,-1];
 function weeklyEditor(key){
  const saved=key.limits.weekly_points||0;
@@ -330,7 +337,7 @@ function bindWeeklyEditor(key){
  const sub=state.subscription,used=weeklyUsed(key),saved=key.limits.weekly_points||0;
  const update=()=>{
    const n=budgetValue();
-   $('weeklyHint').textContent=n?plus(n)+' · '+int(n)+' 积分，已用 '+pts(used)+' · '+(sub.stale?'等待同步，暂不放行':dateTime(sub.resets)+' 重置'):'不受周预算和个人预留限制'
+   $('weeklyHint').textContent=n?plus(n)+' · '+pts(n)+' 积分，已用 '+pts(used)+' · '+(sub.stale?'等待同步，暂不放行':dateTime(sub.resets)+' 重置'):'不受周预算和个人预留限制'
  };
  function select(p){
    for(const btn of $('weekChoices').children){
@@ -362,7 +369,7 @@ function renderSubscription(){
  function windowInfo(title,used,reset,floor=0){
    const left=used==null?null:100-used,stale=s.stale||reset<=Date.now()/1000;
    return '<div><div class="p-row">'+title+pill(!reset?'未同步':stale?'已过期':left<=floor?'已保护':'已同步',stale?'idle':left<=floor?'warn':'')+'</div>'+
-    '<strong>'+(left==null?'—':int(left)+'%')+'</strong>'+poolBar(left||0,floor,left<=floor)+
+    '<strong>'+(left==null?'—':esc(pts(left))+'%')+'</strong>'+poolBar(left||0,floor,left<=floor)+
     '<small class="hint">'+(reset?dateTime(reset)+' 重置':'暂无窗口数据')+(floor?' · 预留 '+floor+'%':'')+'</small></div>'
  }
  const status=state.auth.profile?.plan_type||'ChatGPT';
@@ -380,7 +387,7 @@ function renderSubscription(){
   return [esc(k.name),cap?plus(cap):'不限',cap?int(cap):'—',
    cap?'<div class="budget-used">'+poolBar(ratio,0,ratio>=80)+esc(pts(used))+'</div>'+(estimate?'<small class="warn">含估计 '+esc(pts(estimate))+'</small>':''):'—',
    cap?esc(pts(Math.max(0,cap-used))):'—',
-   !k.enabled?pill('已禁用','idle'):k.limits.expires_at<=Date.now()/1000?pill('已过期','bad'):!cap?pill('不限','idle'):ratio>=100?pill('已用尽','bad'):warning?pill('已暂停','warn'):pill(int(ratio)+'%',ratio>=80?'warn':''),
+   !k.enabled?pill('已禁用','idle'):k.limits.expires_at<=Date.now()/1000?pill('已过期','bad'):!cap?pill('不限','idle'):ratio>=100?pill('已用尽','bad'):warning?pill('已暂停','warn'):pill(Math.floor(ratio)+'%',ratio>=80?'warn':''),
    '<button class="text-action" data-budget="'+esc(k.id)+'">'+icon('SlidersHorizontal')+'配额</button>']
  });
  const models=new Set([...Object.keys(s.rates),...Object.keys(s.weights)]);
@@ -388,7 +395,7 @@ function renderSubscription(){
  const rates=[...models].map(m=>{
    const n=Object.hasOwn(s.rates,m)?s.rates[m]:s.rates['*'];
    const w=Object.hasOwn(s.weights,m)?s.weights[m]:s.weights['*'];
-   return [m==='*'?'其他模型':esc(m),int(n),...[w.input,w.cached,w.output].map(x=>int(1e10*x/n))]
+   return [m==='*'?'其他模型':esc(m),int(n),...[w.input,w.cached,w.output].map(x=>esc(pts(1e10*x/n)))]
  });
  root.innerHTML=(warning?'<div class="platform-alert">'+esc(warning)+'</div>':'')+
   section('订阅额度 · '+status,current,'<div class="p-tools">'+sync+'</div>')+
