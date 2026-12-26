@@ -32,7 +32,9 @@ CLI / browser dashboard / Python caller
   account fingerprint, window timings, used percentages and local cycle ID. The API or Hub
   owns the background poller; requests use the cached window without an upstream lookup.
   Holds pin the rate and cycle alongside the normal lease in one SQLite transaction.
-  Weekly units are integer micro-points. Unavailable snapshots fail closed for opted-in keys.
+  Weekly units are integer micro-points. Settlement weights ordinary input, cache reads and
+  output in cache-read equivalents; raw limits and historical balances are not rescaled.
+  Unavailable snapshots fail closed for opted-in keys.
 - `cluster.py`: optional authenticated loopback coordinator, remote worker adapter,
   node heartbeat and drain. External routing stays with the existing HTTP health checker.
 - `platform_ui.py`: inlined, offline management views and Lucide icons with license notices.
@@ -49,7 +51,8 @@ CLI / browser dashboard / Python caller
 - `transport.py`: shared HTTPS opener with a packaged CA bundle and `SSL_CERT_FILE` override.
 - `server.py`: local OpenAI-compatible HTTP facade, live Responses/Chat SSE forwarding,
   per-key model/reasoning authorization, bounded upstream concurrency, and browser-extension
-  CORS policy.
+  CORS policy. A caller's session hint or prompt cache key becomes a per-credential HMAC
+  UUID on the request-scoped inference client only. No session mapping is persisted.
 - `service.py`: shared background API lifecycle, authenticated control probes, and detached
   process management for both CLI and dashboard.
 - `settings.py`: shared, permission-restricted defaults for CLI and dashboard entry points.

@@ -219,7 +219,7 @@ class Meter:
                                       and not event["reason"].startswith(("oauth", "backend_"))) else 0
             _charge(db, key_id, lease["at"], (event["total"] or estimate) - reserved,
                     0, estimate)
-            subscription.settle(db, event["rid"], event["total"] or 0, bool(estimate))
+            subscription.settle(db, event["rid"], None if estimate else event)
         else:
             _charge(db, key_id, event["at"], event["total"] or 0, 1)
 
@@ -261,7 +261,7 @@ class Meter:
         db.execute("DELETE FROM report_versions WHERE day<?", (int(now//86400)-95,))
         for row in db.execute("SELECT * FROM leases WHERE renewed<=?", (now - LEASE_SECONDS,)):
             _charge(db, row["key_id"], row["at"], 0, 0, row["reserved"])
-            subscription.settle(db, row["rid"], 0, True)
+            subscription.settle(db, row["rid"])
         db.execute("DELETE FROM leases WHERE renewed<=?", (now - LEASE_SECONDS,))
         db.execute("DELETE FROM spend WHERE period LIKE 'm%' AND period < ?",
                    (periods(now - 3600)["rpm"],))

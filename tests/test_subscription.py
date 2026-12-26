@@ -46,8 +46,12 @@ class SubscriptionTests(unittest.TestCase):
         self.assertEqual(self.meter.admit(key, obs), expected)
         return obs
 
-    def settle(self, obs, tokens):
+    def settle(self, obs, tokens, *, cached=None, output=0):
         obs.total = tokens
+        if tokens is not None:
+            obs.input_tokens = tokens - output
+            obs.cached = obs.input_tokens if cached is None else cached
+            obs.output_tokens = output
         obs.started = True
         obs.completed = True
         obs.outcome = "success"
@@ -55,6 +59,60 @@ class SubscriptionTests(unittest.TestCase):
 
     def spent(self):
         return self.sub.view()["usage"].get(self.key.id, {}).get("spent", 0)
+
+    def test_weighted_input_reads_writes_and_reasoning_are_disjoint(self):
+        obs = self.admit()
+        obs.cache_write, obs.reasoning = 3000, 700
+        self.settle(obs, 101000, cached=90000, output=1000)
+        # 10k ordinary inputs (including writes), 90k reads and 1k outputs.
+        self.assertEqual(self.spent(), 31.2)
+        self.assertEqual(self.sub.view()["usage"][self.key.id]["estimated"], 0)
+        with self.keys._connection() as db:
+            self.assertEqual(db.execute("SELECT tokens FROM spend WHERE period='*'").fetchone()[0],
+                             101000)
+        self.settle(self.admit(), 100000, cached=0)
+        self.assertEqual(self.spent(), 191.2)
+        self.settle(self.admit(), 100000)
+        self.assertEqual(self.spent(), 199.2)
+
+    def test_model_weights_and_rates_are_independent(self):
+        self.sub.configure({"floor": 0, "rates": {"*": 1000000}})
+        for model, expected in [("gpt-6.2-sol", 12), ("gpt-6-luna", 6),
+                                ("gpt-5.6-luna", 7), ("unlisted", 12)]:
+            before = self.spent()
+            self.settle(self.admit(model), 20, cached=0, output=10)
+            self.assertAlmostEqual(self.spent() - before, expected)
+        self.assertEqual(self.sub.view()["weights"]["gpt-6-luna"],
+                         {"input": 10, "cached": 1, "output": 50})
+
+    def test_same_total_exhausts_only_the_uncached_key(self):
+        other = self.keys.set_limits(self.keys.create("cached")[0].id, {"weekly_points": 5000})
+        self.settle(self.admit(), 3_125_000, cached=0)
+        self.settle(self.admit(key=other), 3_125_000, cached=3_125_000)
+        self.assertEqual(self.spent(), 5000)
+        self.assertEqual(self.sub.view()["usage"][other.id]["spent"], 250)
+        self.admit(expected="weekly_points")
+        self.settle(self.admit(key=other), 1)
+
+    def test_missing_or_inconsistent_fields_do_not_grant_cache_discounts(self):
+        for inp, out, cached in [(None, None, None), (10000, 0, None),
+                                 (10000, 0, 10001), (10, 0, 10)]:
+            obs = self.admit()
+            obs.total, obs.input_tokens, obs.output_tokens, obs.cached = 10000, inp, out, cached
+            obs.started = obs.completed = True
+            obs.outcome = "success"
+            self.meter.finish(obs)
+        self.assertEqual(self.sub.view()["usage"][self.key.id], {"spent": 64, "estimated": 64})
+
+    def test_upgrade_does_not_rescale_preexisting_spend(self):
+        from codex_subscription.meter import initialize
+        with self.keys._connection() as db:
+            db.execute("INSERT INTO weekly_spend SELECT cycle,?,100000000,0 FROM subscription_windows",
+                       (self.key.id,))
+        initialize(self.keys)
+        self.assertEqual(self.spent(), 100)
+        self.settle(self.admit(), 1000000, cached=0)
+        self.assertEqual(self.spent(), 1700)
 
     def test_mixed_model_budget_and_independent_keys(self):
         self.settle(self.admit(), 25_000_000)
@@ -132,7 +190,7 @@ class SubscriptionTests(unittest.TestCase):
         self.assertEqual(other.admit(key, Observation(key.id, ROUTES[0])), "weekly_points")
 
     def test_atomic_admission_estimate_and_refund(self):
-        key = self.keys.set_limits(self.key.id, {"weekly_points": 2, "reserve": 12500})
+        key = self.keys.set_limits(self.key.id, {"weekly_points": 2, "reserve": 625})
         calls = [Observation(key.id, ROUTES[0]) for _ in range(8)]
         with ThreadPoolExecutor(8) as pool:
             results = list(pool.map(lambda obs: self.meter.admit(key, obs), calls))

@@ -4,6 +4,18 @@ All notable changes are documented here.
 
 ## Unreleased
 
+## 0.14.0 - 2026-12-26
+
+- Restore Codex cache affinity for Responses and Chat Completions (JSON and SSE).
+  Scope the upstream session ID to the authenticated key, using a session header or
+  prompt cache key. No session hints are recorded in usage logs.
+- Weekly points now weight uncached input, cache reads and output separately. Existing
+  conversion values are cache-read equivalents per 10,000 local points. Review them
+  after upgrading: uncached and output-heavy workloads spend points more quickly.
+  Preserve existing charges, reset windows, key limits and raw token counters.
+- Show per-million input, cache and output rates in the subscription dashboard.
+  Restart both API and dashboard. For optional clusters, upgrade the hub first.
+
 ## 0.13.1 - 2026-12-24
 
 - Fix subscription backend rejection of explicit system message items on both text APIs.

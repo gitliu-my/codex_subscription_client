@@ -29,6 +29,25 @@ DEFAULT_RATES = {
     "*": 125_000_000,
 }
 
+# Integer units per (uncached input, output); one cache read is the reference unit.
+# Standard Codex ratios, not the USD estimates used by reports (OpenAI rate card 12642688).
+WEIGHTS = {
+    "gpt-6.3-astra": (20, 100),
+    "gpt-6.2-astra": (20, 100),
+    "gpt-6.2-sol": (20, 100),
+    "gpt-6.1-sol": (20, 100),
+    "gpt-6.1-terra": (20, 100),
+    "gpt-6-astra": (10, 50),
+    "gpt-6-sol": (10, 50),
+    "gpt-6-luna": (10, 50),
+    "gpt-5.6-sol": (10, 60),
+    "gpt-5.6-terra": (10, 60),
+    "gpt-5.6-luna": (10, 60),
+    "gpt-5.3-codex": (10, 80),
+    "gpt-5.2": (10, 80),
+    "*": (20, 100),
+}
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS subscription_windows (
     owner TEXT PRIMARY KEY, cycle TEXT NOT NULL, synced REAL NOT NULL,
@@ -110,7 +129,7 @@ class Subscription:
             if model != "*" and not label(model):
                 raise ValueError("模型标识无效。")
             if type(rate) is not int or not 100_000 <= rate <= 10**12:
-                raise ValueError("每份预算的 Token 数必须为 10 万至 1 万亿之间的整数。")
+                raise ValueError("每份预算的缓存读取 Token 数必须为 10 万至 1 万亿之间的整数。")
         with self.store._connection() as db:
             db.execute("INSERT OR REPLACE INTO subscription_policy VALUES(1,?,?)",
                        (floor, json.dumps(rates)))
@@ -159,7 +178,9 @@ class Subscription:
         with self.store._connection() as db:
             db.execute("BEGIN")
             row = _window(db, owner)
-            info = dict(**_policy(db), stale=_stale(row, time.time()), usage={})
+            info = dict(**_policy(db), stale=_stale(row, time.time()), usage={},
+                        weights={m: {"input": i, "cached": 1, "output": o}
+                                 for m, (i, o) in WEIGHTS.items()})
             if row:
                 info.update({k: row[k] for k in ("synced", "used", "resets", "short_used", "short_resets")})
                 info["usage"] = {
@@ -202,6 +223,19 @@ def _units(tokens, rate):
     return max(int(tokens > 0), (tokens * POINTS * SCALE + rate // 2) // rate)
 
 
+def _weighted_tokens(event):
+    """Return cache-read equivalents and whether the usage split had to be estimated."""
+    inp, out, cached = event["input_tokens"], event["output_tokens"], event["cached"]
+    total = event["total"]
+    input_weight, output_weight = WEIGHTS.get(event["model"], WEIGHTS["*"])
+    if inp is None or out is None or inp + out != total:
+        return total * input_weight, True
+    estimated = cached is None or not 0 <= cached <= inp
+    reads = 0 if estimated else cached
+    # Writes are part of input and reasoning is part of output. Neither is additive.
+    return (inp - reads) * input_weight + reads + out * output_weight, estimated and inp > 0
+
+
 def reserve(db, owner, obs, limits, tokens, now):
     window = _window(db, owner)
     if _stale(window, now):
@@ -220,7 +254,8 @@ def reserve(db, owner, obs, limits, tokens, now):
         obs.quota["resets_at"] = window["short_resets"]
         return "subscription_5h"
     rate = policy["rates"].get(obs.model, policy["rates"]["*"])
-    hold = min(left, max(1, _units(tokens, rate)))
+    input_weight, _ = WEIGHTS.get(obs.model, WEIGHTS["*"])
+    hold = min(left, max(1, _units(tokens * input_weight, rate)))
     db.execute("INSERT INTO weekly_holds VALUES(?,?,?,?,?)",
                (obs.rid, cycle, obs.key_id, rate, hold))
     db.execute("""INSERT INTO weekly_spend VALUES (?,?,?,0)
@@ -229,12 +264,18 @@ def reserve(db, owner, obs, limits, tokens, now):
     return ""
 
 
-def settle(db, rid, tokens, unknown):
+def settle(db, rid, event=None):
     hold = db.execute("SELECT * FROM weekly_holds WHERE rid=?", (rid,)).fetchone()
     if not hold:
         return
-    estimate = hold["reserved"] if unknown else 0
-    spent = estimate or _units(tokens, hold["rate"])
+    if event is None:  # Started without usage, or a lease expired.
+        spent = estimate = hold["reserved"]
+    elif event["total"] is None:  # Rejected before inference.
+        spent = estimate = 0
+    else:
+        weighted, estimated = _weighted_tokens(event)
+        spent = _units(weighted, hold["rate"])
+        estimate = spent if estimated else 0
     db.execute("""UPDATE weekly_spend SET spent=spent+?, estimated=estimated+?
         WHERE cycle=? AND key_id=?""",
                (spent - hold["reserved"], estimate, hold["cycle"], hold["key_id"]))

@@ -256,9 +256,7 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
  .app-shares td:nth-child(5){grid-column:2/4;grid-row:2;text-align:right;color:var(--muted)}
  .app-shares td:nth-child(5)::before{content:"剩余积分 "}
  .app-shares td:nth-child(6){grid-column:3;grid-row:3;text-align:right}
- .rate-table th,.rate-table td{padding:8px 4px;white-space:normal;overflow-wrap:anywhere}
- .rate-table td:nth-child(2){white-space:nowrap}
- .rate-table th:first-child{width:42%}
+ .rate-table th,.rate-table td{padding:8px}
  .budget-fields .range-switch{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
  .platform-dialog .dialog-body{padding:14px}.platform-dialog .dialog-actions{padding:12px 14px}
  .analytics{--gutter:16px}.kpis{grid-template-columns:1fr 1fr;gap:18px 0;padding:20px 0}.kpi:nth-child(odd){padding:0 8px 0 0;border:0}
@@ -373,8 +371,8 @@ function renderSubscription(){
    '<div><div class="p-row">应用周预算'+pill(limited.length+' 个受限应用','idle')+'</div><strong>'+int(allocated)+' 积分</strong>'+
    poolBar(allocated?spent/allocated*100:0,0,allocated&&spent>=allocated)+
    '<small class="hint">已用 '+esc(pts(spent))+' · 剩余 '+esc(pts(remaining))+' · 已分配 '+plus(allocated)+'</small></div></div>';
- const outdated=state.server.running&&!state.server.runtime.weekly_budgets;
- const warning=outdated?'当前后台 API 不执行周预算，请更新并重启服务。':!state.auth.logged_in?'尚未登录订阅账号':s.stale?'订阅窗口尚未同步或已过期，周预算 Key 暂停新请求。':100-s.used<=s.floor?'已达到个人预留，周预算 Key 暂停新请求。':s.short_used===100&&s.short_resets>Date.now()/1000?'5 小时额度已用完，周预算 Key 暂停新请求。':'';
+ const outdated=state.server.running&&!state.server.runtime.weighted_weekly;
+ const warning=outdated?'当前后台 API 不支持加权周预算，请更新并重启服务。':!state.auth.logged_in?'尚未登录订阅账号':s.stale?'订阅窗口尚未同步或已过期，周预算 Key 暂停新请求。':100-s.used<=s.floor?'已达到个人预留，周预算 Key 暂停新请求。':s.short_used===100&&s.short_resets>Date.now()/1000?'5 小时额度已用完，周预算 Key 暂停新请求。':'';
  const sync='<span class="hint">'+(s.synced?'最近同步 '+dateTime(s.synced):'未同步')+'</span>'+
   '<button id="syncUsage" class="text-action" '+(!state.auth.logged_in||syncing?'disabled':'')+'>'+icon('RefreshCw')+(syncing?'同步中':'同步额度')+'</button>';
  const rows=keys.map(k=>{
@@ -385,13 +383,19 @@ function renderSubscription(){
    !k.enabled?pill('已禁用','idle'):k.limits.expires_at<=Date.now()/1000?pill('已过期','bad'):!cap?pill('不限','idle'):ratio>=100?pill('已用尽','bad'):warning?pill('已暂停','warn'):pill(int(ratio)+'%',ratio>=80?'warn':''),
    '<button class="text-action" data-budget="'+esc(k.id)+'">'+icon('SlidersHorizontal')+'配额</button>']
  });
- const rates=Object.entries(s.rates).map(([m,n])=>[m==='*'?'其他模型':esc(m),int(n),int(1e10/n)]);
+ const models=new Set([...Object.keys(s.rates),...Object.keys(s.weights)]);
+ models.delete('*');models.add('*');
+ const rates=[...models].map(m=>{
+   const n=Object.hasOwn(s.rates,m)?s.rates[m]:s.rates['*'];
+   const w=Object.hasOwn(s.weights,m)?s.weights[m]:s.weights['*'];
+   return [m==='*'?'其他模型':esc(m),int(n),...[w.input,w.cached,w.output].map(x=>int(1e10*x/n))]
+ });
  root.innerHTML=(warning?'<div class="platform-alert">'+esc(warning)+'</div>':'')+
   section('订阅额度 · '+status,current,'<div class="p-tools">'+sync+'</div>')+
   section('应用分配',keys.length?'<div class="app-shares">'+table(['应用','周额度','预算积分','已用积分','剩余积分','状态','操作'],rows)+'</div>':blank('暂无应用 Key'),
    '<button class="text-action" data-goto="keys">API Keys '+icon('ArrowUpRight')+'</button>')+
-  section('模型折算','<div class="rate-table">'+table(['模型','每份预算的 Token 数','每百万 Token 积分'],rates)+'</div>'+
-  '<p class="hint">1 Plus = 10,000 本地积分 · 折算基于请求模型与总 Token，不代表官方订阅容量。个人预留仅作用于设置了周预算的 Key。</p>',
+  section('模型折算 · 积分 / 百万 Token','<div class="rate-table">'+table(['模型','缓存 Token / 份','未缓存输入','缓存读取','输出（含推理）'],rates)+'</div>'+
+  '<p class="hint">1 Plus = 10,000 本地积分，不代表官方订阅容量。缓存写入按普通输入计，个人预留仅作用于设置了周预算的 Key。</p>',
   '<button class="text-action" id="editSubscription">'+icon('Settings2')+'折算与预留</button>')
 }
 let syncing=false,subscriptionAttempted=false;
@@ -406,12 +410,12 @@ function editPolicy(){
  const s=state.subscription;
  function rate(model='',n=''){
    return '<div class="rate-inputs">'+(model==='*'?'<span>其他模型</span>':'<input class="field" list="subModels" required placeholder="模型 ID" aria-label="模型 ID" value="'+esc(model)+'">')+
-   '<input type="number" class="field" aria-label="每份预算的 Token 数" min="100000" max="1000000000000" required value="'+n+'">'+
+   '<input type="number" class="field" aria-label="每份预算的缓存读取 Token 数" min="100000" max="1000000000000" required value="'+n+'">'+
    (model==='*'?'':'<button type="button" class="icon-tool" aria-label="删除折算" title="删除折算" data-remove>'+icon('Trash2')+'</button>')+'</div>'
  }
  modal('折算与个人预留','<label>官方周额度预留 (%)<input type="number" class="field" id="reservePct" min="0" max="100" required value="'+s.floor+'"></label>'+
   '<p class="hint">仅保护启用周预算的应用。修改折算仅影响新请求，已扣积分保持不变。</p>'+
-  '<div class="p-row"><strong>模型</strong><span>Token / Plus</span></div><datalist id="subModels">'+subscriptionModels.map(m=>'<option value="'+esc(m.slug)+'"></option>').join('')+'</datalist>'+
+  '<div class="p-row"><strong>模型</strong><span>缓存读取 Token / Plus</span></div><datalist id="subModels">'+subscriptionModels.map(m=>'<option value="'+esc(m.slug)+'"></option>').join('')+'</datalist>'+
   '<div id="rateRows">'+Object.entries(s.rates).map(([m,n])=>rate(m,n)).join('')+'</div>'+
   '<button type="button" class="text-action" id="newRate">'+icon('Plus')+'添加模型</button>',async()=>{
     const rates=Object.create(null);

@@ -3,6 +3,7 @@ from __future__ import annotations
 """Small local OpenAI-compatible HTTP facade for the subscription client."""
 
 import base64
+import hmac
 import json
 import os
 import secrets
@@ -26,6 +27,8 @@ from .responses_compat import (
     translate_responses_options,
 )
 from .settings import DEFAULT_MAX_CONCURRENCY
+
+_SESSION_HEADERS = ("Session-Id", "Session_Id", "X-Session-Id")
 
 
 @dataclass
@@ -106,7 +109,9 @@ class SubscriptionApi:
         )
         return _image_generation_body(result, tool["output_format"])
 
-    def prepare(self, body: dict[str, Any], *, responses_api: bool) -> _PreparedRequest:
+    def prepare(
+        self, body: dict[str, Any], *, responses_api: bool, session_id: uuid.UUID | None = None
+    ) -> _PreparedRequest:
         if responses_api:
             options = translate_responses_options(body)
             items = _normalize_responses_input(body.get("input"))
@@ -123,7 +128,7 @@ class SubscriptionApi:
             body, self.client.model, self.client.reasoning_effort, responses_api=responses_api
         )
         return _PreparedRequest(
-            client=self._request_client(model, effort),
+            client=self._request_client(model, effort, session_id),
             arguments={
                 "input_items": items, "tools": tools,
                 "instructions": instructions, "extra_body": options.backend_options,
@@ -135,7 +140,9 @@ class SubscriptionApi:
             ),
         )
 
-    def _request_client(self, model: str, effort: str) -> CodexSubscriptionClient:
+    def _request_client(
+        self, model: str, effort: str, session_id: uuid.UUID | None = None
+    ) -> CodexSubscriptionClient:
         return CodexSubscriptionClient(
             model=model,
             reasoning_effort=effort,
@@ -146,6 +153,7 @@ class SubscriptionApi:
             models_url=self.client.models_url,
             client_profile=self.client.client_profile,
             event_observer=self.trace.observe if self.trace else None,
+            session_id=session_id,
         )
 
 
@@ -235,7 +243,8 @@ class SubscriptionApiHandler(BaseHTTPRequestHandler):
             return
         if self.path == "/__csub/status":
             self._json(200, {"status": "running", "pid": os.getpid(),
-                             "weekly_budgets": True, **self.server.snapshot()})
+                             "weekly_budgets": True, "weighted_weekly": True,
+                             **self.server.snapshot()})
             return
         if self.path == "/v1/models":
             self._call(
@@ -283,7 +292,8 @@ class SubscriptionApiHandler(BaseHTTPRequestHandler):
             if not self._policy_authorized(body, responses_api=responses_api):
                 return
             try:
-                request = api.prepare(body, responses_api=responses_api)
+                request = api.prepare(body, responses_api=responses_api,
+                                      session_id=self._session_id(body))
             except ValueError as exc:
                 self._error(400, str(exc))
                 return
@@ -484,6 +494,18 @@ class SubscriptionApiHandler(BaseHTTPRequestHandler):
         self._error(401, "Invalid local API key")
         return False
 
+    def _session_id(self, body: dict[str, Any]) -> uuid.UUID | None:
+        # ChatGPT routes cache reads by session-id, independently of prompt_cache_key.
+        hints = (self.headers.get(name, "").strip() for name in _SESSION_HEADERS)
+        hint = next(filter(None, hints), body.get("prompt_cache_key"))
+        if not isinstance(hint, str) or not hint.strip():
+            return None
+        # Scope affinity to the authenticated credential, even in single-key mode.
+        # Never forward the incoming header or reuse a per-request ID as a session.
+        key = self.headers["Authorization"].removeprefix("Bearer ").encode("ascii")
+        digest = hmac.digest(key, b"csub-session-v1\0" + hint.encode("utf-8"), "sha256")
+        return uuid.UUID(bytes=digest[:16], version=4)
+
     def _policy_authorized(
         self,
         body: dict[str, Any],
@@ -579,7 +601,8 @@ class SubscriptionApiHandler(BaseHTTPRequestHandler):
         if origin:
             self.send_header("Access-Control-Allow-Origin", origin)
             self.send_header("Vary", "Origin")
-        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+        self.send_header("Access-Control-Allow-Headers",
+                         ", ".join(("Authorization", "Content-Type", *_SESSION_HEADERS)))
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header(
             "Access-Control-Expose-Headers", "X-Csub-Ignored-Request-Fields, X-Request-ID"

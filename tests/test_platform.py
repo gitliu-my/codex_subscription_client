@@ -76,11 +76,12 @@ class PlatformTests(unittest.TestCase):
             queue_timeout_seconds=.01, meter=meter,
         ))
 
-    def post(self, api, body=None, path=ROUTES[0], key=None):
+    def post(self, api, body=None, path=ROUTES[0], key=None, headers=None):
         data = {"input": "private-prompt"} if body is None else body
         conn = http.client.HTTPConnection("127.0.0.1", api.server_port, timeout=3)
         try:
-            conn.request("POST", path, json.dumps(data), {"Authorization": "Bearer " + (key or self.secret)})
+            conn.request("POST", path, json.dumps(data),
+                         {"Authorization": "Bearer " + (key or self.secret), **(headers or {})})
             response = conn.getresponse()
             return response.status, response.read(), response.getheader("X-Request-ID")
         finally:
@@ -89,6 +90,63 @@ class PlatformTests(unittest.TestCase):
     def rows(self, count):
         eventually(lambda: self.report.query({})["summary"]["requests"] >= count)
         return self.report.query({"logs": True})["logs"]
+
+    def test_session_affinity_is_stable_across_routes_but_isolated_per_key(self):
+        api = self.api()
+        _, other = self.keys.create("other")
+        seen = []
+
+        def capture(client, payload):
+            seen.append((client.session_id, payload.get("prompt_cache_key")))
+            yield from events(client, payload)
+
+        def call(headers, cache=None, secret=None, chat=False, stream=False):
+            data = {"messages": [{"role": "user", "content": "hi"}]} if chat else {"input": "hi"}
+            if cache is not None:
+                data["prompt_cache_key"] = cache
+            status, _, _ = self.post(api, dict(data, stream=stream), ROUTES[int(chat)], secret, headers)
+            self.assertEqual(status, 200)
+            sid, value = seen[-1]
+            self.assertEqual(value, cache)
+            return sid
+
+        with patch.object(CodexSubscriptionClient, "_stream_authenticated", capture):
+            sid = call({}, "private-session")
+            self.assertIsNotNone(sid)
+            self.assertEqual(call({"session_id": "private-session"}, chat=True, stream=True), sid)
+            self.assertEqual(call({"X-Session-Id": "private-session"}, stream=True), sid)
+            self.assertEqual(call({"Session-Id": "private-session", "session_id": "other"},
+                                  "fallback", chat=True), sid)
+            self.assertNotEqual(call({}, "private-session", other), sid)
+            self.assertNotEqual(call({}, "another-session"), sid)
+            self.assertIsNone(call({"X-Client-Request-Id": "private-session"}))
+            self.assertIsNone(api.api.client.session_id)
+        self.rows(7)
+        for path in self.root.glob("test.db*"):
+            content = path.read_bytes()
+            self.assertNotIn(b"private-session", content)
+            self.assertNotIn(str(sid).encode(), content)
+
+    def test_concurrent_sessions_do_not_mutate_shared_client(self):
+        api = self.api()
+        barrier = threading.Barrier(2)
+        seen = []
+
+        def capture(client, payload):
+            barrier.wait(timeout=2)
+            seen.append((payload["prompt_cache_key"], client.session_id))
+            yield from events(client, payload)
+
+        def call(session):
+            return self.post(api, {"input": "hello", "prompt_cache_key": session})[0]
+
+        with patch.object(CodexSubscriptionClient, "_stream_authenticated", capture), \
+             ThreadPoolExecutor(2) as pool:
+            for sessions in (["a", "b"], ["b", "a"]):
+                self.assertEqual(list(pool.map(call, sessions)), [200, 200])
+        self.assertEqual(len(set(seen)), 2)
+        self.assertEqual(len({sid for _, sid in seen if sid}), 2)
+        self.assertIsNone(api.api.client.session_id)
 
     def test_reports_count_inference_only_and_keep_content_private(self):
         api = self.api()
@@ -432,7 +490,7 @@ class PlatformTests(unittest.TestCase):
         return hub, *nodes
 
     def weekly(self, meter):
-        self.keys.set_limits(self.key.id, {"weekly_points": 3, "reserve": 1})
+        self.keys.set_limits(self.key.id, {"weekly_points": 100, "reserve": 1})
         client = Mock()
         client.auth.status.return_value.account_id = "test"
         meter.subscription = sub = Subscription(self.keys, client)
@@ -450,7 +508,8 @@ class PlatformTests(unittest.TestCase):
         self.assertEqual(self.post(api, {"input": "hello", "stream": True})[0], 200)
         body = {"messages": [{"role": "user", "content": "hello"}]}
         self.assertEqual(self.post(api, body, ROUTES[1])[0], 200)
-        eventually(lambda: sub.view()["usage"][self.key.id]["spent"] == 3.2)
+        # Each request: (3 * 20 + 8 + 5 * 100) * 10000 / 100000 = 56.8 points.
+        eventually(lambda: sub.view()["usage"][self.key.id]["spent"] == 113.6)
         with patch.object(CodexSubscriptionClient, "_stream_authenticated") as upstream:
             for path, payload in zip(ROUTES, ({"input": "hello"}, body, {"prompt": "hello"})):
                 status, raw, _ = self.post(api, payload, path)
@@ -460,7 +519,7 @@ class PlatformTests(unittest.TestCase):
                 self.assertEqual(error["remaining_points"], 0)
                 self.assertEqual(error["resets_at"], sub.view()["resets"])
             upstream.assert_not_called()
-        self.assertEqual(sub.view()["usage"][self.key.id]["spent"], 3.2)
+        self.assertEqual(sub.view()["usage"][self.key.id]["spent"], 113.6)
 
     def test_dashboard_blocks_weekly_settings_on_old_api(self):
         ctrl = DashboardController(self.root / "settings.json", self.keys)
@@ -479,7 +538,7 @@ class PlatformTests(unittest.TestCase):
         sub = self.weekly(hub.meter)
         self.assertEqual(self.post(a)[0], 200)
         self.assertEqual(self.post(b)[0], 200)
-        eventually(lambda: sub.view()["usage"][self.key.id]["spent"] == 3.2)
+        eventually(lambda: sub.view()["usage"][self.key.id]["spent"] == 113.6)
         status, raw, _ = self.post(a)
         self.assertEqual(status, 429)
         self.assertEqual(json.loads(raw)["error"]["code"], "weekly_points")

@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import urllib.error
 import urllib.request
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 
@@ -55,6 +56,18 @@ def event(data: dict[str, object]) -> str:
 
 
 class ClientTests(unittest.TestCase):
+    def test_session_id_is_sent_only_on_inference(self) -> None:
+        sid = uuid.uuid4()
+        client = CodexSubscriptionClient(auth=FakeAuth(), allow_login=False, session_id=sid)
+        with patch.object(client, "_open_request", return_value=FakeHttpResponse(b"")) as opened:
+            list(client.iter_response_events([{"role": "user", "content": "hi"}]))
+            request = opened.call_args.args[0]
+            self.assertEqual(request.get_header("Session-id"), str(sid))
+            self.assertNotIn(str(sid), request.data.decode())
+        with patch.object(client, "_read_request", return_value=b'{"models":[]}') as read:
+            client.list_models()
+            self.assertIsNone(read.call_args.args[0].get_header("Session-id"))
+
     def test_verified_model_is_account_scoped_and_does_not_replace_upstream_metadata(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store = VerifiedModelStore(Path(directory) / "verified.json")

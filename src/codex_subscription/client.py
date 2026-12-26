@@ -15,6 +15,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence, TypeVar
@@ -109,8 +110,10 @@ class CodexSubscriptionClient:
         client_profile: CodexClientProfile | None = None,
         verified_models: VerifiedModelStore | None = None,
         event_observer: Callable[[dict[str, Any]], None] | None = None,
+        session_id: uuid.UUID | None = None,
     ) -> None:
         self.event_observer = event_observer
+        self.session_id = session_id
         self.model = model or os.getenv("CODEX_SUBSCRIPTION_MODEL", DEFAULT_MODEL)
         self.reasoning_effort = reasoning_effort or os.getenv(
             "CODEX_SUBSCRIPTION_REASONING_EFFORT", DEFAULT_REASONING_EFFORT
@@ -305,6 +308,8 @@ class CodexSubscriptionClient:
             headers=self._headers(access_token, account_id, "text/event-stream"),
             method="POST",
         )
+        if self.session_id is not None:
+            request.add_header("Session-Id", str(self.session_id))
         response = self._open_request(request)
         try:
             with response:
